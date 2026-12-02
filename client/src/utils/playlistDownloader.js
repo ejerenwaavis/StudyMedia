@@ -68,6 +68,10 @@ export class SequentialPlaylistDownloader {
     format = 'mp4',
     sidecarUrl,
     sidecarApiKey,
+    onlyItemIds = null,
+    silentPreflight = false,
+    checkStorageCap = null,
+    onStorageCapReached = null,
     onPreflightFailed,
     onStateUpdate,
     onItemComplete,
@@ -75,8 +79,18 @@ export class SequentialPlaylistDownloader {
   }) {
     if (this.running) return { started: false, reason: 'already_running' };
 
+    const filterSet = Array.isArray(onlyItemIds)
+      ? new Set(onlyItemIds)
+      : onlyItemIds instanceof Set
+      ? onlyItemIds
+      : null;
+
     const pendingItems = (items || []).filter(
-      (item) => item.sourceType === 'youtube' && !item.isOfflineReady && !String(item.id).startsWith('playlist:')
+      (item) =>
+        item.sourceType === 'youtube' &&
+        !item.isOfflineReady &&
+        !String(item.id).startsWith('playlist:') &&
+        (!filterSet || filterSet.has(item.id))
     );
 
     if (pendingItems.length === 0) {
@@ -90,8 +104,20 @@ export class SequentialPlaylistDownloader {
         health.status === 'unauthorized'
           ? 'Home Sidecar rejected API key — check Settings'
           : 'Home Sidecar is offline — connect Tailscale or start your PC sidecar';
-      onPreflightFailed?.(msg, health);
+      if (!silentPreflight) {
+        onPreflightFailed?.(msg, health);
+      }
       return { started: false, reason: 'sidecar_offline', message: msg };
+    }
+
+    // Step 2: Optional initial storage cap check (with eviction if autoCleanupWatched is enabled)
+    if (typeof checkStorageCap === 'function') {
+      const capCheck = await checkStorageCap();
+      if (!capCheck?.ok) {
+        const capMsg = capCheck?.message || 'Storage cap reached — skipped auto-download';
+        onStorageCapReached?.(capMsg);
+        return { started: false, reason: 'storage_cap_reached', message: capMsg };
+      }
     }
 
     this.running = true;
@@ -102,12 +128,25 @@ export class SequentialPlaylistDownloader {
     const total = pendingItems.length;
     let completed = 0;
     let failed = 0;
+    let stoppedForCap = false;
 
     let wasCancelled = false;
     try {
       for (let idx = 0; idx < pendingItems.length; idx++) {
         await this._waitIfPaused(signal);
         if (signal.aborted) break;
+
+        // Re-check storage cap before each file so device storage never overflows
+        if (idx > 0 && typeof checkStorageCap === 'function') {
+          const capCheck = await checkStorageCap();
+          if (!capCheck?.ok) {
+            stoppedForCap = true;
+            onStorageCapReached?.(
+              capCheck?.message || 'Storage cap reached — paused further auto-downloads'
+            );
+            break;
+          }
+        }
 
         const item = pendingItems[idx];
         const url = getExternalUrl(item);
@@ -227,6 +266,7 @@ export class SequentialPlaylistDownloader {
     return {
       started: true,
       cancelled: wasCancelled,
+      stoppedForCap,
       completed,
       failed,
       total,

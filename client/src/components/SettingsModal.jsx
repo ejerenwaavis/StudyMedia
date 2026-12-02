@@ -22,6 +22,13 @@ import {
   DEFAULT_FALLBACK_CONVERTER_URL,
 } from '../utils/sidecarClient';
 
+const STORAGE_CAP_OPTIONS = [
+  { mb: 1024, label: '1 GB (1024 MB)' },
+  { mb: 2048, label: '2 GB (2048 MB)' },
+  { mb: 5120, label: '5 GB (5120 MB)' },
+  { mb: 10240, label: '10 GB (10240 MB)' },
+];
+
 export default function SettingsModal({
   isOpen,
   onClose,
@@ -29,6 +36,8 @@ export default function SettingsModal({
   doubleTapToSkip,
   doubleTapWindow,
   autoPlayNext = true,
+  offlineStorageCapMB = 2048,
+  autoCleanupWatched = true,
   workspaceId,
   dbConnected,
   r2Configured = false,
@@ -44,6 +53,8 @@ export default function SettingsModal({
   const [dtEnabled, setDtEnabled] = useState(doubleTapToSkip);
   const [dtWindow, setDtWindow] = useState(doubleTapWindow);
   const [autoNext, setAutoNext] = useState(autoPlayNext);
+  const [storageCapMB, setStorageCapMB] = useState(offlineStorageCapMB);
+  const [cleanupWatched, setCleanupWatched] = useState(autoCleanupWatched);
   const [wsId, setWsId] = useState(workspaceId);
   const [scUrl, setScUrl] = useState(sidecarUrl);
   const [scKey, setScKey] = useState(sidecarApiKey);
@@ -67,6 +78,8 @@ export default function SettingsModal({
     setDtEnabled(doubleTapToSkip);
     setDtWindow(doubleTapWindow);
     setAutoNext(autoPlayNext);
+    setStorageCapMB(offlineStorageCapMB || 2048);
+    setCleanupWatched(autoCleanupWatched !== undefined ? Boolean(autoCleanupWatched) : true);
     setWsId(workspaceId);
     setScUrl(sidecarUrl);
     setScKey(sidecarApiKey);
@@ -80,6 +93,8 @@ export default function SettingsModal({
     doubleTapToSkip,
     doubleTapWindow,
     autoPlayNext,
+    offlineStorageCapMB,
+    autoCleanupWatched,
     workspaceId,
     sidecarUrl,
     sidecarApiKey,
@@ -97,6 +112,8 @@ export default function SettingsModal({
       doubleTapToSkip: dtEnabled,
       doubleTapWindow: dtWindow,
       autoPlayNext: autoNext,
+      offlineStorageCapMB: Number(storageCapMB) || 2048,
+      autoCleanupWatched: cleanupWatched,
       workspaceId: wsId.trim() || 'default',
       sidecarUrl: scUrl.trim(),
       sidecarApiKey: scKey.trim(),
@@ -311,6 +328,48 @@ export default function SettingsModal({
                 {clearingStorage ? 'Clearing...' : 'Clear Offline Media'}
               </button>
             </div>
+
+            {/* Smart Storage Cap & Auto-Cleanup */}
+            <div className="mt-3 space-y-2.5 border-t border-zinc-800/80 pt-3">
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-semibold text-zinc-300">
+                    Local Offline Storage Cap (Auto-Download Safety)
+                  </label>
+                  <span className="font-mono text-[10px] text-amber-400">
+                    {storageCapMB >= 1024 ? `${storageCapMB / 1024} GB` : `${storageCapMB} MB`}
+                  </span>
+                </div>
+                <select
+                  value={storageCapMB}
+                  onChange={(e) => setStorageCapMB(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-700 bg-obsidian-900 px-3 py-2 text-xs font-medium text-white focus:border-amber-500 focus:outline-none"
+                >
+                  {STORAGE_CAP_OPTIONS.map((opt) => (
+                    <option key={opt.mb} value={opt.mb} className="bg-obsidian-950 text-white">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex cursor-pointer items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-zinc-200">
+                    Auto-cleanup watched offline episodes
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    Frees local IndexedDB blobs once finished (≥95%) while keeping playlist entries intact. Pin any lecture to keep it offline.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={cleanupWatched}
+                  onChange={(e) => setCleanupWatched(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
+                />
+              </label>
+            </div>
           </div>
 
           {/* 3-Tier Download Pipeline: Home Sidecar + Fallback Public Converter */}
@@ -454,7 +513,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v3.3 • Nov 23
+              StudyMedia v3.4 • Dec 2
             </span>
             <div className="flex items-center gap-2">
               <button

@@ -103,6 +103,18 @@ export async function listMediaFilesMetadata() {
 }
 
 /**
+ * Return exact total bytes stored in StudyMediaDB -> mediaFiles.
+ */
+export async function getTotalStoredBytes() {
+  try {
+    const files = await listMediaFilesMetadata();
+    return files.reduce((sum, f) => sum + (Number(f.sizeBytes) || 0), 0);
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Format bytes into human-readable string (e.g. "1.2 GB", "420 MB").
  */
 export function formatBytes(bytes) {

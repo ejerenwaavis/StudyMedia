@@ -67,6 +67,16 @@ const userSettingsSchema = new mongoose.Schema(
       type: String,
       default: 'https://ytmp3.gl/',
     },
+    offlineStorageCapMB: {
+      type: Number,
+      default: 2048,
+      min: 256,
+      max: 51200,
+    },
+    autoCleanupWatched: {
+      type: Boolean,
+      default: true,
+    },
     playlists: {
       type: mongoose.Schema.Types.Mixed,
       default: null,

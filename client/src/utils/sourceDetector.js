@@ -193,6 +193,10 @@ export function createLocalQueueItem({
     inQueue: true,
     queueOrder,
     lastWatchedAt: new Date().toISOString(),
+    publishedAt: null,
+    addedAt: Date.now(),
+    pinnedOffline: false,
+    completedAt: null,
   };
 }
 
@@ -253,6 +257,10 @@ export function normalizeQueueItem(item) {
     inQueue: item.inQueue !== undefined ? Boolean(item.inQueue) : true,
     queueOrder: item.queueOrder ?? 0,
     lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
+    publishedAt: item.publishedAt || null,
+    addedAt: Number(item.addedAt) || Date.parse(item.lastWatchedAt || '') || Date.now(),
+    pinnedOffline: Boolean(item.pinnedOffline),
+    completedAt: item.completedAt ? Number(item.completedAt) : null,
   };
 }
 
@@ -307,11 +315,15 @@ export async function fetchSourceMetadata(item) {
 }
 
 /**
- * Resolve a YouTube playlist URL into an array of individual videos via /api/playlist.
+ * Resolve a YouTube playlist ID or URL into an array of individual videos via /api/playlist.
  */
-export async function fetchYouTubePlaylist(playlistId) {
+export async function fetchYouTubePlaylist(playlistIdOrUrl) {
+  if (!playlistIdOrUrl) return null;
   try {
-    const res = await fetch(`/api/playlist?list=${encodeURIComponent(playlistId)}`);
+    const str = String(playlistIdOrUrl).trim();
+    const isUrl = /^https?:\/\//i.test(str) || str.includes('youtube.com');
+    const qs = isUrl ? `url=${encodeURIComponent(str)}` : `list=${encodeURIComponent(str)}`;
+    const res = await fetch(`/api/playlist?${qs}`);
     if (!res.ok) return null;
     return await res.json();
   } catch {

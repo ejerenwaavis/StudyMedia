@@ -28,6 +28,55 @@ function parseLengthTextToSeconds(text) {
   return parts[0] || 0;
 }
 
+function parseRelativeDateToIso(text) {
+  if (!text || typeof text !== 'string') return null;
+  const clean = text.trim();
+  if (!clean) return null;
+
+  // Match e.g. "2 days ago", "Streamed 3 weeks ago", "1 year ago", "5 hours ago"
+  const m = clean.match(
+    /(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago/i
+  );
+  if (m) {
+    const amount = Number(m[1]);
+    const unit = m[2].toLowerCase();
+    const unitMs = {
+      second: 1000,
+      minute: 60 * 1000,
+      hour: 60 * 60 * 1000,
+      day: 24 * 60 * 60 * 1000,
+      week: 7 * 24 * 60 * 60 * 1000,
+      month: 30 * 24 * 60 * 60 * 1000,
+      year: 365 * 24 * 60 * 60 * 1000,
+    }[unit];
+    if (Number.isFinite(amount) && unitMs) {
+      return new Date(Date.now() - amount * unitMs).toISOString();
+    }
+  }
+
+  // Fallback for explicit date strings like "May 14, 2024"
+  const parsed = Date.parse(clean);
+  if (Number.isFinite(parsed) && parsed > 946684800000) {
+    return new Date(parsed).toISOString();
+  }
+  return null;
+}
+
+function extractPlaylistIdFromInput(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (/^[a-zA-Z0-9_-]{8,}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    const listParam = (parsed.searchParams.get('list') || '').trim();
+    if (/^[a-zA-Z0-9_-]{8,}$/.test(listParam)) return listParam;
+  } catch {
+    // ignore URL parse error
+  }
+  const match = trimmed.match(/[?&]list=([a-zA-Z0-9_-]{8,})/);
+  return match ? match[1] : '';
+}
+
 /**
  * Walk a parsed YouTube ytInitialData object recursively to gather playlist items
  * across both legacy `playlistVideoRenderer` and current `lockupViewModel` schemas.
@@ -44,6 +93,8 @@ function extractPlaylistItemsFromData(node, results = [], seen = new Set()) {
     const vid = r.videoId;
     if (/^[a-zA-Z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
       seen.add(vid);
+      const infoText = (r.videoInfo?.runs || []).map((run) => run.text).join(' ');
+      const publishedAt = parseRelativeDateToIso(infoText);
       results.push({
         videoId: vid,
         title:
@@ -54,6 +105,7 @@ function extractPlaylistItemsFromData(node, results = [], seen = new Set()) {
         duration:
           Number(r.lengthSeconds) ||
           parseLengthTextToSeconds(r.lengthText?.simpleText || ''),
+        publishedAt,
       });
     }
     return results;
@@ -73,11 +125,27 @@ function extractPlaylistItemsFromData(node, results = [], seen = new Set()) {
       const badgeText =
         vm.contentImage?.thumbnailViewModel?.overlays?.[0]?.thumbnailOverlayBadgeViewModel
           ?.thumbnailBadges?.[0]?.thumbnailBadgeViewModel?.text || '';
+      const metaRows =
+        vm.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+      let publishedAt = null;
+      let author = '';
+      for (const row of metaRows) {
+        const parts = (row?.metadataParts || []).map((p) => p?.text?.content || '').filter(Boolean);
+        for (const part of parts) {
+          const parsedDate = parseRelativeDateToIso(part);
+          if (parsedDate && !publishedAt) {
+            publishedAt = parsedDate;
+          } else if (!author && !/views|watching/i.test(part) && !parsedDate) {
+            author = part;
+          }
+        }
+      }
       results.push({
         videoId: vid,
         title,
-        author: '',
+        author,
         duration: parseLengthTextToSeconds(badgeText),
+        publishedAt,
       });
     }
     return results;
@@ -166,73 +234,39 @@ exports.getMediaMetadata = async (req, res) => {
 };
 
 exports.getYouTubePlaylist = async (req, res) => {
-  const playlistId = (req.query.list || req.query.playlistId || '').trim();
+  const playlistId = extractPlaylistIdFromInput(
+    req.query.list || req.query.playlistId || req.query.url || ''
+  );
   if (!playlistId || !/^[a-zA-Z0-9_-]{8,}$/.test(playlistId)) {
-    return res.status(400).json({ error: 'Invalid or missing YouTube playlist ID' });
+    return res.status(400).json({ error: 'Invalid or missing YouTube playlist ID or URL' });
   }
 
-  // Tier 1: Parse full playlist page ytInitialData (supports 100+ items across legacy & lockupViewModel)
-  try {
-    const pageUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
-    const htmlRes = await fetch(pageUrl, {
+  const pageUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
+  const feedUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
+
+  // Fetch playlist HTML (full 100+ items) and Atom XML feed (exact ISO <published> dates) in parallel
+  const [htmlOutcome, feedOutcome] = await Promise.allSettled([
+    fetch(pageUrl, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         'Accept-Language': 'en-US,en;q=0.9',
         Cookie: 'CONSENT=YES+1',
       },
-    });
+    }).then((r) => (r.ok ? r.text() : null)),
+    fetch(feedUrl).then((r) => (r.ok ? r.text() : null)),
+  ]);
 
-    if (htmlRes.ok) {
-      const html = await htmlRes.text();
-      const data = extractYtInitialDataJson(html);
-
-      if (data) {
-        const playlistTitle =
-          data?.metadata?.playlistMetadataRenderer?.title ||
-          data?.header?.playlistHeaderRenderer?.title?.simpleText ||
-          data?.header?.pageHeaderRenderer?.pageTitle ||
-          'YouTube Playlist';
-
-        const extracted = extractPlaylistItemsFromData(data);
-        const items = extracted.map((entry) => ({
-          videoId: entry.videoId,
-          title: entry.title,
-          author: entry.author || '',
-          duration: Number.isFinite(entry.duration) ? entry.duration : 0,
-          thumbnail: `https://img.youtube.com/vi/${entry.videoId}/hqdefault.jpg`,
-          sourceUrl: `https://www.youtube.com/watch?v=${entry.videoId}&list=${playlistId}`,
-        }));
-
-        if (items.length > 0) {
-          return res.json({
-            playlistId,
-            playlistTitle,
-            count: items.length,
-            items,
-          });
-        }
-      }
-    }
-  } catch {
-    // Fall through to Tier 2 Atom XML feed
-  }
-
-  // Tier 2: YouTube Atom XML feed fallback (reliable for standard public playlists)
-  try {
-    const feedUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`;
-    const feedRes = await fetch(feedUrl);
-    if (!feedRes.ok) {
-      return res.status(404).json({ error: 'Playlist could not be resolved' });
-    }
-    const xml = await feedRes.text();
+  // Parse Atom XML feed into a map of videoId -> { publishedAt, author, title } plus fallback list
+  const atomByVideoId = new Map();
+  let atomTitle = '';
+  const atomItems = [];
+  if (feedOutcome.status === 'fulfilled' && feedOutcome.value) {
+    const xml = feedOutcome.value;
     const feedTitleMatch = xml.match(/<title>([^<]+)<\/title>/);
-    const playlistTitle = feedTitleMatch
-      ? decodeXmlEntities(feedTitleMatch[1])
-      : 'YouTube Playlist';
+    if (feedTitleMatch) atomTitle = decodeXmlEntities(feedTitleMatch[1]);
 
     const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
-    const items = [];
     let m;
     while ((m = entryRegex.exec(xml)) !== null) {
       const entry = m[1];
@@ -241,29 +275,77 @@ exports.getYouTubePlaylist = async (req, res) => {
       const vid = vidMatch[1].trim();
       const titleMatch = entry.match(/<title>([^<]+)<\/title>/);
       const authorMatch = entry.match(/<author>\s*<name>([^<]+)<\/name>/);
+      const publishedMatch = entry.match(/<published>([^<]+)<\/published>/);
+      const publishedAt = publishedMatch ? publishedMatch[1].trim() : null;
+      const author = authorMatch ? decodeXmlEntities(authorMatch[1]) : '';
+      const title = titleMatch ? decodeXmlEntities(titleMatch[1]) : `Lecture (${vid})`;
 
-      items.push({
+      atomByVideoId.set(vid, { publishedAt, author, title });
+      atomItems.push({
         videoId: vid,
-        title: titleMatch ? decodeXmlEntities(titleMatch[1]) : `Lecture (${vid})`,
-        author: authorMatch ? decodeXmlEntities(authorMatch[1]) : '',
+        title,
+        author,
         duration: 0,
+        publishedAt,
         thumbnail: `https://img.youtube.com/vi/${vid}/hqdefault.jpg`,
         sourceUrl: `https://www.youtube.com/watch?v=${vid}&list=${playlistId}`,
       });
     }
-
-    if (items.length > 0) {
-      return res.json({
-        playlistId,
-        playlistTitle,
-        count: items.length,
-        items,
-      });
-    }
-    return res.status(404).json({ error: 'No playable videos found in playlist' });
-  } catch (err) {
-    return res.status(502).json({ error: 'Failed to resolve playlist', details: err.message });
   }
+
+  // Tier 1: Parse full playlist page ytInitialData (supports 100+ items across legacy & lockupViewModel)
+  if (htmlOutcome.status === 'fulfilled' && htmlOutcome.value) {
+    try {
+      const data = extractYtInitialDataJson(htmlOutcome.value);
+      if (data) {
+        const playlistTitle =
+          data?.metadata?.playlistMetadataRenderer?.title ||
+          data?.header?.playlistHeaderRenderer?.title?.simpleText ||
+          data?.header?.pageHeaderRenderer?.pageTitle ||
+          atomTitle ||
+          'YouTube Playlist';
+
+        const extracted = extractPlaylistItemsFromData(data);
+        const items = extracted.map((entry) => {
+          const atomMeta = atomByVideoId.get(entry.videoId);
+          return {
+            videoId: entry.videoId,
+            title: entry.title,
+            author: entry.author || atomMeta?.author || '',
+            duration: Number.isFinite(entry.duration) ? entry.duration : 0,
+            publishedAt: atomMeta?.publishedAt || entry.publishedAt || null,
+            thumbnail: `https://img.youtube.com/vi/${entry.videoId}/hqdefault.jpg`,
+            sourceUrl: `https://www.youtube.com/watch?v=${entry.videoId}&list=${playlistId}`,
+          };
+        });
+
+        if (items.length > 0) {
+          return res.json({
+            playlistId,
+            sourcePlaylistUrl: pageUrl,
+            playlistTitle,
+            count: items.length,
+            items,
+          });
+        }
+      }
+    } catch {
+      // Fall through to Tier 2 Atom XML items
+    }
+  }
+
+  // Tier 2: YouTube Atom XML feed fallback
+  if (atomItems.length > 0) {
+    return res.json({
+      playlistId,
+      sourcePlaylistUrl: pageUrl,
+      playlistTitle: atomTitle || 'YouTube Playlist',
+      count: atomItems.length,
+      items: atomItems,
+    });
+  }
+
+  return res.status(404).json({ error: 'No playable videos found in playlist' });
 };
 
 exports.getState = async (req, res) => {
@@ -422,6 +504,8 @@ exports.updateSettings = async (req, res) => {
       'sidecarUrl',
       'sidecarApiKey',
       'fallbackConverterUrl',
+      'offlineStorageCapMB',
+      'autoCleanupWatched',
       'playlists',
     ];
     const update = {};
@@ -476,6 +560,13 @@ exports.getPlaylists = async (req, res) => {
         isSharedWithFriends: Boolean(doc.isSharedWithFriends),
         isOwner,
         ownerName: doc.userId?.displayName || 'Friend',
+        sourcePlaylistUrl: doc.sourcePlaylistUrl || null,
+        sourcePlaylistId: doc.sourcePlaylistId || null,
+        lastSyncedAt: doc.lastSyncedAt || null,
+        autoSync: Boolean(doc.autoSync),
+        autoDownloadNew: Boolean(doc.autoDownloadNew),
+        autoDownloadFormat: doc.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4',
+        sortBy: doc.sortBy || 'custom',
         createdAt: doc.createdAt || Date.now(),
         updatedAt: doc.updatedAt || Date.now(),
         items: Array.isArray(doc.items) ? doc.items : [],
@@ -545,9 +636,16 @@ exports.syncPlaylists = async (req, res) => {
                 sizeBytes: item.sizeBytes ? Number(item.sizeBytes) : null,
                 queueOrder: idx,
                 lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
+                publishedAt: item.publishedAt || null,
+                addedAt: Number(item.addedAt) || Number(pl.createdAt) || Date.now(),
+                pinnedOffline: Boolean(item.pinnedOffline),
+                completedAt: item.completedAt ? Number(item.completedAt) : null,
               };
             })
         : [];
+
+      const validSorts = ['custom', 'newly_added', 'date_released', 'oldest_first', 'title_az'];
+      const safeSortBy = validSorts.includes(pl.sortBy) ? pl.sortBy : 'custom';
 
       await Playlist.findOneAndUpdate(
         { userId: req.user.id, playlistId },
@@ -555,6 +653,13 @@ exports.syncPlaylists = async (req, res) => {
           $set: {
             name: String(pl.name || 'Study Queue').trim() || 'Study Queue',
             isSharedWithFriends: Boolean(pl.isSharedWithFriends),
+            sourcePlaylistUrl: pl.sourcePlaylistUrl || null,
+            sourcePlaylistId: pl.sourcePlaylistId || null,
+            lastSyncedAt: pl.lastSyncedAt ? Number(pl.lastSyncedAt) : null,
+            autoSync: Boolean(pl.autoSync),
+            autoDownloadNew: Boolean(pl.autoDownloadNew),
+            autoDownloadFormat: pl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4',
+            sortBy: safeSortBy,
             items: cleanItems,
             updatedAt: Number(pl.updatedAt) || Date.now(),
           },

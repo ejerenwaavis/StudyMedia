@@ -22,6 +22,10 @@ const playlistItemSchema = new mongoose.Schema(
     sizeBytes: { type: Number, default: null },
     queueOrder: { type: Number, default: 0 },
     lastWatchedAt: { type: String, default: null },
+    publishedAt: { type: String, default: null },
+    addedAt: { type: Number, default: () => Date.now() },
+    pinnedOffline: { type: Boolean, default: false },
+    completedAt: { type: Number, default: null },
   },
   { _id: false }
 );
@@ -47,6 +51,36 @@ const playlistSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
     index: true,
+  },
+  sourcePlaylistUrl: {
+    type: String,
+    default: null,
+  },
+  sourcePlaylistId: {
+    type: String,
+    default: null,
+  },
+  lastSyncedAt: {
+    type: Number,
+    default: null,
+  },
+  autoSync: {
+    type: Boolean,
+    default: false,
+  },
+  autoDownloadNew: {
+    type: Boolean,
+    default: false,
+  },
+  autoDownloadFormat: {
+    type: String,
+    enum: ['mp3', 'mp4'],
+    default: 'mp4',
+  },
+  sortBy: {
+    type: String,
+    enum: ['custom', 'newly_added', 'date_released', 'oldest_first', 'title_az'],
+    default: 'custom',
   },
   items: {
     type: [playlistItemSchema],

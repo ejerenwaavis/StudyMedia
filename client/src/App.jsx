@@ -63,6 +63,7 @@ import {
   deleteMediaFile,
   clearAllMediaFiles,
   extractMediaInfo,
+  getTotalStoredBytes,
 } from './storage/mediaDB';
 import {
   extractViaSidecar,
@@ -75,6 +76,38 @@ import { SequentialPlaylistDownloader } from './utils/playlistDownloader';
 const STORAGE_KEY = 'studymedia_state_v1';
 const DEFAULT_PLAYLIST_ID = 'default';
 const INTERVAL_PRESETS = [5, 10, 15, 30, 60];
+const AUTO_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const VALID_SORT_MODES = ['custom', 'newly_added', 'date_released', 'oldest_first', 'title_az'];
+
+function getSortedPlaylistItems(items, sortBy = 'custom') {
+  if (!Array.isArray(items) || items.length <= 1 || !sortBy || sortBy === 'custom') {
+    return Array.isArray(items) ? items : [];
+  }
+  const list = [...items];
+  const getReleaseTs = (item) => {
+    const pub = item?.publishedAt ? Date.parse(item.publishedAt) : NaN;
+    if (Number.isFinite(pub)) return pub;
+    return Number(item?.addedAt) || Date.parse(item?.lastWatchedAt || '') || 0;
+  };
+  const getAddedTs = (item) =>
+    Number(item?.addedAt) || Date.parse(item?.lastWatchedAt || '') || 0;
+
+  if (sortBy === 'newly_added') {
+    list.sort((a, b) => getAddedTs(b) - getAddedTs(a));
+  } else if (sortBy === 'date_released') {
+    list.sort((a, b) => getReleaseTs(b) - getReleaseTs(a));
+  } else if (sortBy === 'oldest_first') {
+    list.sort((a, b) => getReleaseTs(a) - getReleaseTs(b));
+  } else if (sortBy === 'title_az') {
+    list.sort((a, b) =>
+      String(a?.title || '').localeCompare(String(b?.title || ''), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      })
+    );
+  }
+  return list;
+}
 
 function createDefaultPlaylist(items = []) {
   const now = Date.now();
@@ -83,6 +116,13 @@ function createDefaultPlaylist(items = []) {
     name: 'Study Queue',
     isSharedWithFriends: false,
     isOwner: true,
+    sourcePlaylistUrl: null,
+    sourcePlaylistId: null,
+    lastSyncedAt: null,
+    autoSync: false,
+    autoDownloadNew: false,
+    autoDownloadFormat: 'mp4',
+    sortBy: 'custom',
     createdAt: now,
     updatedAt: now,
     items,
@@ -93,20 +133,53 @@ function normalizePlaylists(rawPlaylists) {
   if (!Array.isArray(rawPlaylists) || rawPlaylists.length === 0) return null;
   const cleaned = rawPlaylists
     .filter((pl) => pl && typeof pl === 'object')
-    .map((pl, idx) => ({
-      id: String(pl.id || pl.playlistId || `pl_${Date.now()}_${idx}`),
-      name:
-        String(pl.name || (idx === 0 ? 'Study Queue' : `Playlist ${idx + 1}`)).trim() ||
-        'Study Queue',
-      isSharedWithFriends: Boolean(pl.isSharedWithFriends),
-      isOwner: pl.isOwner !== undefined ? Boolean(pl.isOwner) : true,
-      ownerName: pl.ownerName || null,
-      createdAt: Number(pl.createdAt) || Date.now(),
-      updatedAt: Number(pl.updatedAt) || Number(pl.createdAt) || Date.now(),
-      items: Array.isArray(pl.items)
+    .map((pl, idx) => {
+      const id = String(pl.id || pl.playlistId || `pl_${Date.now()}_${idx}`);
+      const items = Array.isArray(pl.items)
         ? pl.items.map(normalizeQueueItem).filter(Boolean)
-        : [],
-    }));
+        : [];
+
+      // Backfill sourcePlaylistId / sourcePlaylistUrl for existing YouTube-created playlists
+      let sourcePlaylistId = pl.sourcePlaylistId || null;
+      let sourcePlaylistUrl = pl.sourcePlaylistUrl || null;
+      if (!sourcePlaylistId && !sourcePlaylistUrl && id !== DEFAULT_PLAYLIST_ID && items.length > 0) {
+        const ytPlIds = items.map((i) => i.playlistId).filter(Boolean);
+        if (ytPlIds.length > 0) {
+          const firstPlId = ytPlIds[0];
+          const matchCount = ytPlIds.filter((pid) => pid === firstPlId).length;
+          if (matchCount >= Math.ceil(items.length * 0.6)) {
+            sourcePlaylistId = firstPlId;
+            sourcePlaylistUrl = `https://www.youtube.com/playlist?list=${firstPlId}`;
+          }
+        }
+      }
+      if (sourcePlaylistId && !sourcePlaylistUrl) {
+        sourcePlaylistUrl = `https://www.youtube.com/playlist?list=${sourcePlaylistId}`;
+      }
+
+      const hasSource = Boolean(sourcePlaylistUrl);
+      const sortBy = VALID_SORT_MODES.includes(pl.sortBy) ? pl.sortBy : 'custom';
+
+      return {
+        id,
+        name:
+          String(pl.name || (idx === 0 ? 'Study Queue' : `Playlist ${idx + 1}`)).trim() ||
+          'Study Queue',
+        isSharedWithFriends: Boolean(pl.isSharedWithFriends),
+        isOwner: pl.isOwner !== undefined ? Boolean(pl.isOwner) : true,
+        ownerName: pl.ownerName || null,
+        sourcePlaylistUrl,
+        sourcePlaylistId,
+        lastSyncedAt: pl.lastSyncedAt ? Number(pl.lastSyncedAt) : null,
+        autoSync: pl.autoSync !== undefined ? Boolean(pl.autoSync) : hasSource,
+        autoDownloadNew: Boolean(pl.autoDownloadNew),
+        autoDownloadFormat: pl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4',
+        sortBy,
+        createdAt: Number(pl.createdAt) || Date.now(),
+        updatedAt: Number(pl.updatedAt) || Number(pl.createdAt) || Date.now(),
+        items,
+      };
+    });
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -154,6 +227,10 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
           : item.sourceType,
       sizeBytes: localCopy.sizeBytes || item.sizeBytes || null,
       lastPosition: Math.max(item.lastPosition || 0, localCopy.lastPosition || 0),
+      pinnedOffline: Boolean(item.pinnedOffline || localCopy.pinnedOffline),
+      publishedAt: item.publishedAt || localCopy.publishedAt || null,
+      addedAt: Number(item.addedAt) || Number(localCopy.addedAt) || Date.now(),
+      completedAt: item.completedAt || localCopy.completedAt || null,
     };
   };
 
@@ -203,6 +280,10 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
       );
       mergedOwned.push({
         ...remotePl,
+        sourcePlaylistUrl: remotePl.sourcePlaylistUrl || localPl.sourcePlaylistUrl || null,
+        sourcePlaylistId: remotePl.sourcePlaylistId || localPl.sourcePlaylistId || null,
+        lastSyncedAt: Math.max(remotePl.lastSyncedAt || 0, localPl.lastSyncedAt || 0) || null,
+        sortBy: remotePl.sortBy || localPl.sortBy || 'custom',
         items: [...remotePl.items.map(mergeItemWithLocal), ...localOnlyOffline],
       });
     }
@@ -328,7 +409,14 @@ export default function App() {
   const [autoPlayNext, setAutoPlayNext] = useState(
     initialLocal?.autoPlayNext !== undefined ? Boolean(initialLocal.autoPlayNext) : true
   );
+  const [offlineStorageCapMB, setOfflineStorageCapMB] = useState(
+    Number(initialLocal?.offlineStorageCapMB) || 2048
+  );
+  const [autoCleanupWatched, setAutoCleanupWatched] = useState(
+    initialLocal?.autoCleanupWatched !== undefined ? Boolean(initialLocal.autoCleanupWatched) : true
+  );
   const [audioOnlyMode, setAudioOnlyMode] = useState(initialLocal?.audioOnlyMode || false);
+  const [syncingPlaylistIds, setSyncingPlaylistIds] = useState({});
 
   const [sidecarUrl, setSidecarUrl] = useState(initialSidecar.sidecarUrl);
   const [sidecarApiKey, setSidecarApiKey] = useState(initialSidecar.sidecarApiKey);
@@ -375,6 +463,10 @@ export default function App() {
   const toastTimerRef = useRef(null);
   const statusToastTimerRef = useRef(null);
   const dragCounterRef = useRef(0);
+  const playlistsRef = useRef(playlists);
+  playlistsRef.current = playlists;
+  const cleanedUpCompletedIdsRef = useRef(new Set());
+  const autoSyncTriggeredRef = useRef(false);
 
   const wakeLock = useWakeLock(true);
   const isOnline = useOnlineStatus();
@@ -386,13 +478,16 @@ export default function App() {
     statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 3800);
   }, []);
 
-  // Derived active playlist, queue, history, and active playing item
+  // Derived active playlist, sorted queue, history, and active playing item
   const activePlaylist = useMemo(
     () => playlists.find((p) => p.id === activePlaylistId) || playlists[0] || createDefaultPlaylist([]),
     [playlists, activePlaylistId]
   );
 
-  const queue = activePlaylist.items;
+  const queue = useMemo(
+    () => getSortedPlaylistItems(activePlaylist.items, activePlaylist.sortBy),
+    [activePlaylist.items, activePlaylist.sortBy]
+  );
 
   const history = useMemo(
     () =>
@@ -420,7 +515,7 @@ export default function App() {
     if (activeItemId) {
       if (queue.some((i) => i.id === activeItemId)) return queue;
       const owner = playlists.find((pl) => pl.items.some((i) => i.id === activeItemId));
-      if (owner) return owner.items;
+      if (owner) return getSortedPlaylistItems(owner.items, owner.sortBy);
     }
     return queue;
   }, [activeItemId, queue, playlists]);
@@ -485,6 +580,8 @@ export default function App() {
           doubleTapToSkip,
           doubleTapWindow,
           autoPlayNext,
+          offlineStorageCapMB,
+          autoCleanupWatched,
           audioOnlyMode,
         })
       );
@@ -503,6 +600,8 @@ export default function App() {
     doubleTapToSkip,
     doubleTapWindow,
     autoPlayNext,
+    offlineStorageCapMB,
+    autoCleanupWatched,
     audioOnlyMode,
   ]);
 
@@ -627,6 +726,10 @@ export default function App() {
           if (data.settings.doubleTapWindow) setDoubleTapWindow(data.settings.doubleTapWindow);
           if (data.settings.autoPlayNext !== undefined)
             setAutoPlayNext(Boolean(data.settings.autoPlayNext));
+          if (data.settings.offlineStorageCapMB)
+            setOfflineStorageCapMB(Number(data.settings.offlineStorageCapMB) || 2048);
+          if (data.settings.autoCleanupWatched !== undefined)
+            setAutoCleanupWatched(Boolean(data.settings.autoCleanupWatched));
           if (data.settings.activeMode) setMode(data.settings.activeMode);
           if (data.settings.activeVideoId && !activeItemId)
             setActiveItemId(data.settings.activeVideoId);
@@ -772,8 +875,118 @@ export default function App() {
     }
   }, [playableTrackList, currentTrackIndex, syncSettingsToServer]);
 
+  // --- Smart Storage-Safe Cleanup & Cap Enforcement ---
+  const stripLocalBlobKeepItem = useCallback(
+    async (item) => {
+      if (!item || !item.isOfflineReady || !item.localBlobId || item.pinnedOffline) return false;
+      const blobId = item.localBlobId;
+      await deleteMediaFile(blobId).catch(() => {});
+
+      const fallbackSourceType = item.r2Key
+        ? 'r2'
+        : item.sourceUrl
+        ? detectSourceFromUrl(item.sourceUrl)?.sourceType || 'youtube'
+        : item.sourceType || 'local';
+
+      updateItemAcrossAll(item.id, (i) => ({
+        ...i,
+        sourceType: fallbackSourceType,
+        localBlobId: null,
+        isOfflineReady: false,
+        sizeBytes: item.r2Key ? i.sizeBytes : null,
+      }));
+      return true;
+    },
+    [updateItemAcrossAll]
+  );
+
+  // Auto-cleanup hook when an item ends or reaches >= 95% watched
+  const cleanupCompletedItemOfflineBlob = useCallback(
+    async (itemId) => {
+      if (!itemId) return;
+      const nowTs = Date.now();
+      let targetItem = null;
+      for (const pl of playlistsRef.current) {
+        const found = pl.items.find((i) => i.id === itemId);
+        if (found) {
+          targetItem = found;
+          break;
+        }
+      }
+      if (!targetItem) return;
+
+      // Always record completedAt timestamp on the item
+      if (!targetItem.completedAt) {
+        updateItemAcrossAll(itemId, (i) => ({
+          ...i,
+          completedAt: i.completedAt || nowTs,
+        }));
+      }
+
+      if (!autoCleanupWatched) return;
+      if (!targetItem.isOfflineReady || !targetItem.localBlobId || targetItem.pinnedOffline) return;
+      if (cleanedUpCompletedIdsRef.current.has(targetItem.localBlobId)) return;
+
+      cleanedUpCompletedIdsRef.current.add(targetItem.localBlobId);
+      const removed = await stripLocalBlobKeepItem(targetItem);
+      if (removed) {
+        showNotice(`Auto-cleaned watched offline copy of "${targetItem.title}"`, 'info');
+      }
+    },
+    [autoCleanupWatched, stripLocalBlobKeepItem, updateItemAcrossAll, showNotice]
+  );
+
+  // Ensure local IndexedDB usage stays under offlineStorageCapMB before auto-downloading
+  const ensureStorageUnderCap = useCallback(async () => {
+    const capBytes = Math.max(256, Number(offlineStorageCapMB) || 2048) * 1024 * 1024;
+    let usedBytes = await getTotalStoredBytes();
+    if (usedBytes < capBytes) return { ok: true, usedBytes, capBytes };
+
+    if (autoCleanupWatched) {
+      // Collect all completed, unpinned offline items across playlists (oldest watched first)
+      const candidatesMap = new Map();
+      for (const pl of playlistsRef.current) {
+        for (const item of pl.items || []) {
+          if (!item.isOfflineReady || !item.localBlobId || item.pinnedOffline) continue;
+          const isCompleted =
+            Boolean(item.completedAt) ||
+            (item.duration > 0 && (item.lastPosition || 0) / item.duration >= 0.95);
+          if (isCompleted && !candidatesMap.has(item.id)) {
+            candidatesMap.set(item.id, item);
+          }
+        }
+      }
+
+      const candidates = Array.from(candidatesMap.values()).sort((a, b) => {
+        const aTs = a.completedAt || Date.parse(a.lastWatchedAt || '') || 0;
+        const bTs = b.completedAt || Date.parse(b.lastWatchedAt || '') || 0;
+        return aTs - bTs;
+      });
+
+      for (const item of candidates) {
+        await stripLocalBlobKeepItem(item);
+        usedBytes = await getTotalStoredBytes();
+        if (usedBytes < capBytes) {
+          return { ok: true, usedBytes, capBytes };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      usedBytes,
+      capBytes,
+      message: 'Storage cap reached — skipped auto-download',
+    };
+  }, [offlineStorageCapMB, autoCleanupWatched, stripLocalBlobKeepItem]);
+
   // Auto-advance strictly to the next playable item when a video ends (keeps fullscreen active)
   const handleAutoAdvance = useCallback(() => {
+    // Run auto-cleanup for the finished lecture regardless of autoPlayNext
+    if (activeItemId) {
+      cleanupCompletedItemOfflineBlob(activeItemId);
+    }
+
     if (!autoPlayNext) return;
     if (playingPlaylistItems.length === 0) return;
 
@@ -791,7 +1004,14 @@ export default function App() {
         return;
       }
     }
-  }, [autoPlayNext, playingPlaylistItems, activeItemId, isOnline, syncSettingsToServer]);
+  }, [
+    autoPlayNext,
+    playingPlaylistItems,
+    activeItemId,
+    isOnline,
+    syncSettingsToServer,
+    cleanupCompletedItemOfflineBlob,
+  ]);
 
   const seekIntervalRef = useRef(seekInterval);
   seekIntervalRef.current = seekInterval;
@@ -881,6 +1101,13 @@ export default function App() {
         name: name.trim() || 'Untitled Playlist',
         isSharedWithFriends: false,
         isOwner: true,
+        sourcePlaylistUrl: null,
+        sourcePlaylistId: null,
+        lastSyncedAt: null,
+        autoSync: false,
+        autoDownloadNew: false,
+        autoDownloadFormat: 'mp4',
+        sortBy: 'custom',
         createdAt: now,
         updatedAt: now,
         items: [],
@@ -890,6 +1117,43 @@ export default function App() {
       showNotice(`Created playlist "${newPlaylist.name}"`, 'success');
     },
     [showNotice]
+  );
+
+  const handleUpdatePlaylistMeta = useCallback((playlistId, patch) => {
+    if (!playlistId || !patch || typeof patch !== 'object') return;
+    const now = Date.now();
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        // Allow changing sortBy locally even on shared playlists; only owner edits sync/autoDownload
+        if (pl.isOwner === false) {
+          return patch.sortBy ? { ...pl, sortBy: patch.sortBy } : pl;
+        }
+        return {
+          ...pl,
+          ...patch,
+          updatedAt: now,
+        };
+      })
+    );
+  }, []);
+
+  const handleTogglePinOffline = useCallback(
+    (item) => {
+      if (!item?.id) return;
+      const nextPinned = !item.pinnedOffline;
+      updateItemAcrossAll(item.id, (i) => ({
+        ...i,
+        pinnedOffline: nextPinned,
+      }));
+      showNotice(
+        nextPinned
+          ? `Pinned "${item.title}" offline (kept during auto-cleanup)`
+          : `Unpinned "${item.title}"`,
+        'info'
+      );
+    },
+    [updateItemAcrossAll, showNotice]
   );
 
   const handleRenamePlaylist = useCallback(
@@ -942,25 +1206,27 @@ export default function App() {
   );
 
   // Touch & Pointer Drag-and-Drop / Move Up-Down reordering (never disturbs active playback!)
+  // If playlist is currently sorted, bakes the visual order and automatically switches to 'custom'
   const handleMoveQueueItem = useCallback(
     (fromIdx, toIdx) => {
       const now = Date.now();
       setPlaylists((prev) =>
         prev.map((pl) => {
           if (pl.id !== activePlaylist.id || pl.isOwner === false) return pl;
+          const baseItems = getSortedPlaylistItems(pl.items, pl.sortBy);
           if (
             fromIdx < 0 ||
             toIdx < 0 ||
-            fromIdx >= pl.items.length ||
-            toIdx >= pl.items.length
+            fromIdx >= baseItems.length ||
+            toIdx >= baseItems.length
           ) {
             return pl;
           }
-          const reordered = arrayMove(pl.items, fromIdx, toIdx).map((item, idx) => ({
+          const reordered = arrayMove(baseItems, fromIdx, toIdx).map((item, idx) => ({
             ...item,
             queueOrder: idx,
           }));
-          return { ...pl, items: reordered, updatedAt: now };
+          return { ...pl, sortBy: 'custom', items: reordered, updatedAt: now };
         })
       );
     },
@@ -1296,6 +1562,220 @@ export default function App() {
     playlistDownloaderRef.current.cancel();
   }, []);
 
+  // --- Live YouTube Playlist Sync (Safe Merge + Orientation Matching + Storage-Safe Auto-Download) ---
+  const handleSyncYouTubePlaylist = useCallback(
+    async (playlistId, manual = false) => {
+      if (!isOnline) {
+        if (manual) showNotice('Connect to the internet to sync YouTube playlists.', 'info');
+        return;
+      }
+      const targetPl = playlistsRef.current.find((p) => p.id === playlistId);
+      if (!targetPl || (!targetPl.sourcePlaylistUrl && !targetPl.sourcePlaylistId)) return;
+
+      setSyncingPlaylistIds((prev) => ({ ...prev, [playlistId]: true }));
+      try {
+        const queryTarget = targetPl.sourcePlaylistUrl || targetPl.sourcePlaylistId;
+        const fetched = await fetchYouTubePlaylist(queryTarget);
+        if (!fetched || !Array.isArray(fetched.items) || fetched.items.length === 0) {
+          if (manual) {
+            showNotice(`Could not sync "${targetPl.name}" — playlist unavailable.`, 'error');
+          }
+          return;
+        }
+
+        const now = Date.now();
+        const nowIso = new Date(now).toISOString();
+        const currentPl = playlistsRef.current.find((p) => p.id === playlistId) || targetPl;
+
+        const existingIdSet = new Set();
+        const existingUrlSet = new Set();
+        for (const item of currentPl.items || []) {
+          if (item.id) existingIdSet.add(item.id);
+          if (item.videoId) existingIdSet.add(item.videoId);
+          if (item.sourceUrl) existingUrlSet.add(item.sourceUrl.split('&list=')[0]);
+        }
+
+        const fetchedByVid = new Map();
+        const isExistingEntry = (entry) => {
+          const cleanUrl = entry.sourceUrl ? entry.sourceUrl.split('&list=')[0] : '';
+          return existingIdSet.has(entry.videoId) || (cleanUrl && existingUrlSet.has(cleanUrl));
+        };
+
+        // Determine orientation: where do existing items sit in YouTube's fetched list?
+        let firstExistingIdx = -1;
+        fetched.items.forEach((entry, idx) => {
+          fetchedByVid.set(entry.videoId, entry);
+          if (firstExistingIdx === -1 && isExistingEntry(entry)) {
+            firstExistingIdx = idx;
+          }
+        });
+
+        const toPrepend = [];
+        const toAppend = [];
+
+        fetched.items.forEach((entry, idx) => {
+          if (isExistingEntry(entry)) return;
+          const normalized = normalizeQueueItem({
+            id: entry.videoId,
+            videoId: entry.videoId,
+            sourceType: 'youtube',
+            sourceUrl: entry.sourceUrl,
+            localBlobId: null,
+            playlistId: fetched.playlistId || currentPl.sourcePlaylistId,
+            playlistTitle: fetched.playlistTitle || currentPl.name,
+            title: entry.title,
+            author: entry.author || '',
+            thumbnail: entry.thumbnail,
+            duration: entry.duration || 0,
+            publishedAt: entry.publishedAt || null,
+            addedAt: now + (fetched.items.length - idx),
+            lastPosition: 0,
+            isOfflineReady: false,
+            inQueue: true,
+            queueOrder: 0,
+            lastWatchedAt: nowIso,
+          });
+          if (!normalized) return;
+
+          // If brand-new items appear BEFORE the first existing item -> newest-first playlist -> prepend!
+          // Otherwise -> oldest-first playlist -> append!
+          if (firstExistingIdx > 0 && idx < firstExistingIdx) {
+            toPrepend.push(normalized);
+          } else {
+            toAppend.push(normalized);
+          }
+        });
+
+        const newlyAdded = [...toPrepend, ...toAppend];
+
+        setPlaylists((prev) =>
+          prev.map((pl) => {
+            if (pl.id !== playlistId) return pl;
+            // Never overwrite, reorder, or delete existing items; only backfill missing publishedAt/duration
+            const preservedExisting = pl.items.map((item) => {
+              const remote = fetchedByVid.get(item.id) || fetchedByVid.get(item.videoId);
+              if (!remote) return item;
+              return {
+                ...item,
+                publishedAt: item.publishedAt || remote.publishedAt || null,
+                duration: item.duration > 0 ? item.duration : remote.duration || 0,
+              };
+            });
+
+            const mergedItems = [...toPrepend, ...preservedExisting, ...toAppend].map(
+              (item, idx) => ({ ...item, queueOrder: idx })
+            );
+
+            return {
+              ...pl,
+              sourcePlaylistUrl:
+                pl.sourcePlaylistUrl ||
+                fetched.sourcePlaylistUrl ||
+                `https://www.youtube.com/playlist?list=${fetched.playlistId}`,
+              sourcePlaylistId: pl.sourcePlaylistId || fetched.playlistId || null,
+              lastSyncedAt: now,
+              updatedAt: newlyAdded.length > 0 ? now : pl.updatedAt,
+              items: mergedItems,
+            };
+          })
+        );
+
+        if (newlyAdded.length > 0) {
+          upsertHistoryItems(newlyAdded);
+          showNotice(
+            `Added ${newlyAdded.length} new episode${newlyAdded.length === 1 ? '' : 's'} to "${currentPl.name}"`,
+            'success'
+          );
+
+          // Optional Storage-Safe Auto-Download for brand-new episodes via Home Sidecar
+          if (currentPl.autoDownloadNew && sidecarConfigured) {
+            const downloader = playlistDownloaderRef.current;
+            if (!downloader.isRunning()) {
+              const dlFormat = currentPl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4';
+              downloader.start({
+                playlistId: currentPl.id,
+                items: newlyAdded,
+                onlyItemIds: newlyAdded.map((i) => i.id),
+                format: dlFormat,
+                sidecarUrl,
+                sidecarApiKey,
+                silentPreflight: true,
+                checkStorageCap: ensureStorageUnderCap,
+                onStorageCapReached: (msg) => {
+                  showNotice(msg || 'Storage cap reached — skipped auto-download', 'info');
+                },
+                onStateUpdate: (state) => {
+                  setBatchDownload(state);
+                },
+                onItemComplete: (item, upgradePatch) => {
+                  updateItemAcrossAll(item.id, (existing) => ({
+                    ...existing,
+                    ...upgradePatch,
+                  }));
+                  setBatchErrors((prev) => {
+                    if (!prev[item.id]) return prev;
+                    const next = { ...prev };
+                    delete next[item.id];
+                    return next;
+                  });
+                },
+                onItemError: (item, errorMessage) => {
+                  setBatchErrors((prev) => ({ ...prev, [item.id]: errorMessage }));
+                },
+              });
+            }
+          }
+        } else if (manual) {
+          showNotice(`"${currentPl.name}" is already up to date.`, 'info');
+        }
+      } catch {
+        if (manual) {
+          showNotice(`Failed to sync "${targetPl.name}".`, 'error');
+        }
+      } finally {
+        setSyncingPlaylistIds((prev) => {
+          const next = { ...prev };
+          delete next[playlistId];
+          return next;
+        });
+      }
+    },
+    [
+      isOnline,
+      sidecarConfigured,
+      sidecarUrl,
+      sidecarApiKey,
+      ensureStorageUnderCap,
+      upsertHistoryItems,
+      updateItemAcrossAll,
+      showNotice,
+    ]
+  );
+
+  // Smart Auto-Refresh on app load (checks YouTube playlists with autoSync: true if stale > 6 hours)
+  useEffect(() => {
+    if (!isOnline || autoSyncTriggeredRef.current) return;
+    if (authRequired && !auth?.token) return;
+
+    const timer = setTimeout(async () => {
+      if (autoSyncTriggeredRef.current) return;
+      autoSyncTriggeredRef.current = true;
+      const now = Date.now();
+      const duePlaylists = playlistsRef.current.filter(
+        (pl) =>
+          pl.isOwner !== false &&
+          Boolean(pl.sourcePlaylistUrl || pl.sourcePlaylistId) &&
+          pl.autoSync !== false &&
+          (!pl.lastSyncedAt || now - pl.lastSyncedAt > AUTO_SYNC_INTERVAL_MS)
+      );
+      for (const pl of duePlaylists) {
+        await handleSyncYouTubePlaylist(pl.id, false);
+      }
+    }, 3500);
+
+    return () => clearTimeout(timer);
+  }, [isOnline, authRequired, auth?.token, handleSyncYouTubePlaylist]);
+
   // Add or Play any URL (YouTube video, YouTube playlist, Vimeo, or Direct MP4/MP3)
   const handleAddUrl = async (playImmediately = true, overridePlaylistMode = null) => {
     setUrlError('');
@@ -1318,8 +1798,12 @@ export default function App() {
       try {
         const playlistData = await fetchYouTubePlaylist(detected.playlistId);
         if (playlistData && Array.isArray(playlistData.items) && playlistData.items.length > 0) {
-          const nowIso = new Date().toISOString();
+          const now = Date.now();
+          const nowIso = new Date(now).toISOString();
           const ytPlaylistName = playlistData.playlistTitle || 'YouTube Playlist';
+          const canonicalSourceUrl =
+            playlistData.sourcePlaylistUrl ||
+            `https://www.youtube.com/playlist?list=${detected.playlistId}`;
 
           const playlistItems = playlistData.items.map((entry, idx) =>
             normalizeQueueItem({
@@ -1334,6 +1818,8 @@ export default function App() {
               author: entry.author || '',
               thumbnail: entry.thumbnail,
               duration: entry.duration || 0,
+              publishedAt: entry.publishedAt || null,
+              addedAt: now - idx,
               lastPosition: 0,
               isOfflineReady: false,
               inQueue: true,
@@ -1343,13 +1829,19 @@ export default function App() {
           );
 
           if (effectivePlaylistMode === 'new') {
-            const now = Date.now();
             const newPlId = `pl_${now}_${Math.random().toString(36).slice(2, 6)}`;
             const newNamedPlaylist = {
               id: newPlId,
               name: ytPlaylistName,
               isSharedWithFriends: false,
               isOwner: true,
+              sourcePlaylistUrl: canonicalSourceUrl,
+              sourcePlaylistId: detected.playlistId,
+              lastSyncedAt: now,
+              autoSync: true,
+              autoDownloadNew: false,
+              autoDownloadFormat: 'mp4',
+              sortBy: 'custom',
               createdAt: now,
               updatedAt: now,
               items: playlistItems,
@@ -1359,7 +1851,6 @@ export default function App() {
           } else {
             // Append into currently active playlist (deduplicating by id)
             const targetId = activePlaylist.id;
-            const now = Date.now();
             setPlaylists((prev) =>
               prev.map((pl) => {
                 if (pl.id !== targetId) return pl;
@@ -1487,13 +1978,20 @@ export default function App() {
     (time, dur) => {
       if (!activeItemId) return;
       const nowIso = new Date().toISOString();
+      const effectiveDur = dur > 0 ? dur : activeItem?.duration || 0;
+      const reachedEnd = effectiveDur > 0 && time / effectiveDur >= 0.95;
 
       updateItemAcrossAll(activeItemId, (i) => ({
         ...i,
         lastPosition: time,
         duration: dur > 0 ? dur : i.duration,
         lastWatchedAt: nowIso,
+        ...(reachedEnd && !i.completedAt ? { completedAt: Date.now() } : {}),
       }));
+
+      if (reachedEnd) {
+        cleanupCompletedItemOfflineBlob(activeItemId);
+      }
 
       if (
         isOnline &&
@@ -1516,7 +2014,15 @@ export default function App() {
         }).catch(() => {});
       }
     },
-    [activeItemId, activeItem, workspaceId, isOnline, auth?.token, updateItemAcrossAll]
+    [
+      activeItemId,
+      activeItem,
+      workspaceId,
+      isOnline,
+      auth?.token,
+      updateItemAcrossAll,
+      cleanupCompletedItemOfflineBlob,
+    ]
   );
 
   const handleSelectVideo = (item) => {
@@ -1827,11 +2333,15 @@ export default function App() {
     localImportProgress,
     batchDownload,
     batchErrors,
+    syncingPlaylistIds,
     onSelectPlaylist: handleSelectPlaylist,
     onCreatePlaylist: handleCreatePlaylist,
     onRenamePlaylist: handleRenamePlaylist,
     onDeletePlaylist: handleDeletePlaylist,
     onToggleSharePlaylist: handleToggleSharePlaylist,
+    onSyncPlaylist: handleSyncYouTubePlaylist,
+    onUpdatePlaylistMeta: handleUpdatePlaylistMeta,
+    onTogglePinOffline: handleTogglePinOffline,
     onSelectVideo: handleSelectVideo,
     onRemoveFromQueue: handleRemoveFromQueue,
     onDeleteHistoryItem: handleDeleteHistoryItem,
@@ -2485,6 +2995,8 @@ export default function App() {
         doubleTapToSkip={doubleTapToSkip}
         doubleTapWindow={doubleTapWindow}
         autoPlayNext={autoPlayNext}
+        offlineStorageCapMB={offlineStorageCapMB}
+        autoCleanupWatched={autoCleanupWatched}
         workspaceId={workspaceId}
         dbConnected={dbConnected}
         r2Configured={r2Configured}
@@ -2499,6 +3011,10 @@ export default function App() {
           setDoubleTapToSkip(next.doubleTapToSkip);
           setDoubleTapWindow(next.doubleTapWindow);
           setAutoPlayNext(next.autoPlayNext);
+          setOfflineStorageCapMB(next.offlineStorageCapMB || 2048);
+          setAutoCleanupWatched(
+            next.autoCleanupWatched !== undefined ? Boolean(next.autoCleanupWatched) : true
+          );
           setWorkspaceId(next.workspaceId);
           setSidecarUrl(next.sidecarUrl || '');
           setSidecarApiKey(next.sidecarApiKey || '');
@@ -2508,6 +3024,9 @@ export default function App() {
             doubleTapToSkip: next.doubleTapToSkip,
             doubleTapWindow: next.doubleTapWindow,
             autoPlayNext: next.autoPlayNext,
+            offlineStorageCapMB: next.offlineStorageCapMB || 2048,
+            autoCleanupWatched:
+              next.autoCleanupWatched !== undefined ? Boolean(next.autoCleanupWatched) : true,
             workspaceId: next.workspaceId,
             sidecarUrl: next.sidecarUrl || '',
             sidecarApiKey: next.sidecarApiKey || '',

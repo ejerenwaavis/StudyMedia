@@ -47,6 +47,9 @@ import {
   Users,
   LayoutList,
   Image as ImageIcon,
+  RefreshCw,
+  ArrowUpDown,
+  Pin,
 } from 'lucide-react';
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
@@ -54,6 +57,26 @@ import { getExternalUrl, isAudioItem, TRUSTED_DOWNLOADERS } from '../utils/sourc
 import { buildConverterUrl, DEFAULT_FALLBACK_CONVERTER_URL } from '../utils/sidecarClient';
 
 const VIEW_MODE_KEY = 'studymedia_queue_view_v1';
+
+const SORT_OPTIONS = [
+  { id: 'custom', label: 'Custom / Manual Order' },
+  { id: 'newly_added', label: 'Newly Added' },
+  { id: 'date_released', label: 'Date Released' },
+  { id: 'oldest_first', label: 'Oldest First' },
+  { id: 'title_az', label: 'Title (A–Z)' },
+];
+
+function formatRelativeSync(ts) {
+  if (!ts) return 'Never synced';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
 
 function loadSavedViewMode() {
   try {
@@ -84,6 +107,7 @@ function SortableQueueCard({
   onMoveQueueItem,
   onRemove,
   onDeleteLocalFile,
+  onTogglePinOffline,
   onUploadToR2,
   onSaveR2Offline,
   onDeleteFromR2,
@@ -401,6 +425,26 @@ function SortableQueueCard({
             </button>
           )}
 
+          {item.isOfflineReady && onTogglePinOffline && (
+            <button
+              type="button"
+              onClick={() => onTogglePinOffline(item)}
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                item.pinnedOffline
+                  ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                  : 'text-zinc-400 hover:bg-obsidian-800 hover:text-zinc-200'
+              }`}
+              title={
+                item.pinnedOffline
+                  ? 'Pinned offline (protected from auto-cleanup — click to unpin)'
+                  : 'Pin offline so auto-cleanup keeps this episode on device'
+              }
+            >
+              <Pin className="h-2.5 w-2.5" />
+              {item.pinnedOffline ? 'Pinned' : 'Pin'}
+            </button>
+          )}
+
           {item.isOfflineReady && onDeleteLocalFile && (
             <button
               type="button"
@@ -526,15 +570,19 @@ export default function QueuePanel({
   localImportProgress = null,
   batchDownload = null,
   batchErrors = {},
+  syncingPlaylistIds = {},
   onSelectPlaylist,
   onCreatePlaylist,
   onRenamePlaylist,
   onDeletePlaylist,
   onToggleSharePlaylist,
+  onSyncPlaylist,
+  onUpdatePlaylistMeta,
   onSelectVideo,
   onRemoveFromQueue,
   onDeleteHistoryItem,
   onDeleteLocalFile,
+  onTogglePinOffline,
   onUploadToR2,
   onSaveR2Offline,
   onDeleteFromR2,
@@ -554,9 +602,11 @@ export default function QueuePanel({
 
   const [playlistFormMode, setPlaylistFormMode] = useState(null);
   const [playlistNameDraft, setPlaylistNameDraft] = useState('');
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
 
   const replaceTargetRef = useRef(null);
   const replaceInputRef = useRef(null);
+  const sortMenuRef = useRef(null);
 
   useEffect(() => {
     try {
@@ -566,8 +616,29 @@ export default function QueuePanel({
     }
   }, [viewMode]);
 
+  useEffect(() => {
+    if (!sortMenuOpen) return;
+    const onPointerDown = (e) => {
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target)) {
+        setSortMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setSortMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sortMenuOpen]);
+
   const activePlaylist =
     playlists.find((p) => p.id === activePlaylistId) || playlists[0] || null;
+  const activeSortBy = activePlaylist?.sortBy || 'custom';
+  const isSyncingActive = Boolean(activePlaylist && syncingPlaylistIds?.[activePlaylist.id]);
+  const hasYouTubeSource = Boolean(activePlaylist?.sourcePlaylistUrl);
 
   const pendingYouTubeCount = queue.filter(
     (item) =>
@@ -704,37 +775,172 @@ export default function QueuePanel({
           </button>
         </div>
 
-        {/* Details vs Thumbnails Explorer Toggle */}
-        <div
-          className="flex shrink-0 items-center rounded-xl border border-zinc-800 bg-obsidian-950 p-0.5"
-          title="Switch between Details list (full titles) and Thumbnails view"
-        >
-          <button
-            type="button"
-            onClick={() => setViewMode('details')}
-            title="Details View (Full Titles, No Thumbnails)"
-            aria-label="Details View"
-            className={`rounded-lg p-1.5 transition ${
-              viewMode === 'details'
-                ? 'bg-amber-500 text-black'
-                : 'text-zinc-400 hover:text-white'
-            }`}
+        {/* Top-Right Sort Menu + Details vs Thumbnails Explorer Toggle */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {tab === 'queue' && activePlaylist && (
+            <div ref={sortMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setSortMenuOpen((prev) => !prev)}
+                title={`Sort playlist (${
+                  SORT_OPTIONS.find((o) => o.id === activeSortBy)?.label || 'Custom'
+                })`}
+                aria-label="Sort playlist"
+                className={`relative rounded-xl border p-1.5 transition ${
+                  sortMenuOpen || activeSortBy !== 'custom'
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-zinc-800 bg-obsidian-950 text-zinc-400 hover:border-zinc-700 hover:text-white'
+                }`}
+              >
+                <ArrowUpDown className="h-3.5 w-3.5" />
+                {activeSortBy !== 'custom' && (
+                  <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-amber-400" />
+                )}
+              </button>
+
+              {sortMenuOpen && (
+                <div className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-zinc-800 bg-obsidian-950 p-1.5 shadow-2xl backdrop-blur-md">
+                  <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                    Sort Playlist
+                  </p>
+                  <div className="space-y-0.5">
+                    {SORT_OPTIONS.map((opt) => {
+                      const selected = activeSortBy === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            onUpdatePlaylistMeta?.(activePlaylist.id, { sortBy: opt.id });
+                            setSortMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition ${
+                            selected
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'text-zinc-300 hover:bg-obsidian-800 hover:text-white'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {selected && <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {hasYouTubeSource && activePlaylist.isOwner !== false && (
+                    <div className="mt-1.5 space-y-2 border-t border-zinc-800/90 px-2 pb-1 pt-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                          YouTube Sync
+                        </span>
+                        <span className="font-mono text-[9px] text-zinc-500">
+                          {formatRelativeSync(activePlaylist.lastSyncedAt)}
+                        </span>
+                      </div>
+
+                      <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-zinc-300">
+                        <span>Auto-sync (every 6h)</span>
+                        <input
+                          type="checkbox"
+                          checked={activePlaylist.autoSync !== false}
+                          onChange={(e) =>
+                            onUpdatePlaylistMeta?.(activePlaylist.id, {
+                              autoSync: e.target.checked,
+                            })
+                          }
+                          className="h-3.5 w-3.5 accent-amber-500"
+                        />
+                      </label>
+
+                      <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-zinc-300">
+                        <span>Auto-download new</span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(activePlaylist.autoDownloadNew)}
+                          onChange={(e) =>
+                            onUpdatePlaylistMeta?.(activePlaylist.id, {
+                              autoDownloadNew: e.target.checked,
+                            })
+                          }
+                          className="h-3.5 w-3.5 accent-emerald-500"
+                        />
+                      </label>
+
+                      {activePlaylist.autoDownloadNew && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span className="text-[10px] text-zinc-400">Download format</span>
+                          <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdatePlaylistMeta?.(activePlaylist.id, {
+                                  autoDownloadFormat: 'mp4',
+                                })
+                              }
+                              className={`rounded px-1.5 py-0.5 transition ${
+                                (activePlaylist.autoDownloadFormat || 'mp4') === 'mp4'
+                                  ? 'bg-emerald-500 text-black'
+                                  : 'text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              MP4
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdatePlaylistMeta?.(activePlaylist.id, {
+                                  autoDownloadFormat: 'mp3',
+                                })
+                              }
+                              className={`rounded px-1.5 py-0.5 transition ${
+                                activePlaylist.autoDownloadFormat === 'mp3'
+                                  ? 'bg-emerald-500 text-black'
+                                  : 'text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              MP3
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className="flex shrink-0 items-center rounded-xl border border-zinc-800 bg-obsidian-950 p-0.5"
+            title="Switch between Details list (full titles) and Thumbnails view"
           >
-            <LayoutList className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('thumbnails')}
-            title="Thumbnails View"
-            aria-label="Thumbnails View"
-            className={`rounded-lg p-1.5 transition ${
-              viewMode === 'thumbnails'
-                ? 'bg-amber-500 text-black'
-                : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            <ImageIcon className="h-3.5 w-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('details')}
+              title="Details View (Full Titles, No Thumbnails)"
+              aria-label="Details View"
+              className={`rounded-lg p-1.5 transition ${
+                viewMode === 'details'
+                  ? 'bg-amber-500 text-black'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <LayoutList className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('thumbnails')}
+              title="Thumbnails View"
+              aria-label="Thumbnails View"
+              className={`rounded-lg p-1.5 transition ${
+                viewMode === 'thumbnails'
+                  ? 'bg-amber-500 text-black'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <ImageIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -770,6 +976,27 @@ export default function QueuePanel({
 
             {activePlaylist?.isOwner !== false && (
               <>
+                {hasYouTubeSource && (
+                  <button
+                    type="button"
+                    disabled={!isOnline || isSyncingActive}
+                    onClick={() => activePlaylist && onSyncPlaylist?.(activePlaylist.id, true)}
+                    title={
+                      isSyncingActive
+                        ? 'Checking YouTube for new episodes...'
+                        : `Sync YouTube playlist (${formatRelativeSync(activePlaylist.lastSyncedAt)})`
+                    }
+                    aria-label="Sync YouTube playlist"
+                    className={`shrink-0 rounded-xl border p-1.5 transition disabled:opacity-50 ${
+                      isSyncingActive
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                        : 'border-zinc-800 bg-obsidian-950 text-zinc-400 hover:border-amber-500/40 hover:text-amber-300'
+                    }`}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSyncingActive ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => activePlaylist && onToggleSharePlaylist?.(activePlaylist.id)}
@@ -1024,6 +1251,7 @@ export default function QueuePanel({
                     onMoveQueueItem={activePlaylist?.isOwner !== false ? onMoveQueueItem : null}
                     onRemove={activePlaylist?.isOwner !== false ? onRemoveFromQueue : null}
                     onDeleteLocalFile={onDeleteLocalFile}
+                    onTogglePinOffline={onTogglePinOffline}
                     onUploadToR2={onUploadToR2}
                     onSaveR2Offline={onSaveR2Offline}
                     onDeleteFromR2={onDeleteFromR2}
@@ -1065,6 +1293,7 @@ export default function QueuePanel({
                 onMoveQueueItem={null}
                 onRemove={onDeleteHistoryItem}
                 onDeleteLocalFile={onDeleteLocalFile}
+                onTogglePinOffline={onTogglePinOffline}
                 onUploadToR2={onUploadToR2}
                 onSaveR2Offline={onSaveR2Offline}
                 onDeleteFromR2={onDeleteFromR2}
