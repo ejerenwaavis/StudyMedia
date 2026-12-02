@@ -8,6 +8,9 @@ export class HTML5Adapter extends MediaAdapter {
     super(container, callbacks);
     this.mediaEl = null;
     this.objectUrl = null;
+    this.trackBlobUrls = [];
+    this.subtitleTracks = [];
+    this.activeSubtitleLang = null;
     this.pendingRate = 1;
     this.initialSeekDone = false;
     this._listeners = [];
@@ -22,6 +25,61 @@ export class HTML5Adapter extends MediaAdapter {
       }
       this.objectUrl = null;
     }
+    this._revokeTrackUrls();
+  }
+
+  _revokeTrackUrls() {
+    if (Array.isArray(this.trackBlobUrls) && this.trackBlobUrls.length > 0) {
+      for (const url of this.trackBlobUrls) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.trackBlobUrls = [];
+    this.subtitleTracks = [];
+  }
+
+  _applyTextTrackModes(langOrNull) {
+    if (!this.mediaEl || !this.mediaEl.textTracks) return;
+    const target = langOrNull ? String(langOrNull).trim() : null;
+    const textTracks = this.mediaEl.textTracks;
+    let matchedIndex = -1;
+
+    if (target) {
+      for (let i = 0; i < textTracks.length; i++) {
+        if (textTracks[i].language === target) {
+          matchedIndex = i;
+          break;
+        }
+      }
+      // Fallback: prefix match (e.g. 'en' matches 'en-US' or 'en-orig')
+      if (matchedIndex === -1) {
+        const base = target.toLowerCase().split('-')[0];
+        for (let i = 0; i < textTracks.length; i++) {
+          const trackLang = (textTracks[i].language || '').toLowerCase();
+          if (trackLang === base || trackLang.startsWith(`${base}-`)) {
+            matchedIndex = i;
+            break;
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < textTracks.length; i++) {
+      textTracks[i].mode = i === matchedIndex ? 'showing' : 'disabled';
+    }
+  }
+
+  getSubtitleTracks() {
+    return this.subtitleTracks || [];
+  }
+
+  setSubtitleTrack(langOrNull) {
+    this.activeSubtitleLang = langOrNull || null;
+    this._applyTextTrackModes(this.activeSubtitleLang);
   }
 
   _bind(el, event, handler) {
@@ -38,6 +96,7 @@ export class HTML5Adapter extends MediaAdapter {
 
     let srcUrl = null;
     let isAudio = isAudioItem(source);
+    let storedSubtitles = [];
 
     // Priority 1: Local IndexedDB Blob (0 R2 / network requests!)
     if (source.localBlobId || (source.sourceType === 'local' && !source.r2Key)) {
@@ -48,6 +107,9 @@ export class HTML5Adapter extends MediaAdapter {
         if (record && record.blob) {
           if (record.mimeType && record.mimeType.toLowerCase().startsWith('audio/')) {
             isAudio = true;
+          }
+          if (Array.isArray(record.subtitles) && record.subtitles.length > 0) {
+            storedSubtitles = record.subtitles;
           }
           this.objectUrl = URL.createObjectURL(record.blob);
           srcUrl = this.objectUrl;
@@ -154,15 +216,38 @@ export class HTML5Adapter extends MediaAdapter {
       this.container.appendChild(wrapper);
     } else {
       mediaEl.className = 'h-full w-full bg-black object-contain';
+      if (storedSubtitles.length > 0) {
+        const trackMeta = [];
+        for (const sub of storedSubtitles) {
+          if (!sub || typeof sub.vtt !== 'string' || !sub.vtt.trim()) continue;
+          const vttBlob = new Blob([sub.vtt], { type: 'text/vtt;charset=utf-8' });
+          const vttUrl = URL.createObjectURL(vttBlob);
+          this.trackBlobUrls.push(vttUrl);
+
+          const trackEl = document.createElement('track');
+          trackEl.kind = 'subtitles';
+          trackEl.src = vttUrl;
+          trackEl.srclang = sub.lang || 'en';
+          trackEl.label = sub.label || sub.lang || 'English';
+          trackEl.default = false;
+          mediaEl.appendChild(trackEl);
+          trackMeta.push({ lang: trackEl.srclang, label: trackEl.label });
+        }
+        this.subtitleTracks = trackMeta;
+      }
       this.container.appendChild(mediaEl);
     }
 
     this.mediaEl = mediaEl;
+    // Start with all tracks disabled until player preference is applied
+    this._applyTextTrackModes(null);
+    this.callbacks.onSubtitlesChange?.(this.subtitleTracks);
 
     this._bind(mediaEl, 'loadedmetadata', () => {
       if (this.destroyed) return;
       const dur = this.getDuration();
       mediaEl.playbackRate = this.pendingRate;
+      this._applyTextTrackModes(this.activeSubtitleLang);
 
       if (startTime > 2 && (!dur || startTime < dur - 5) && !this.initialSeekDone) {
         this.initialSeekDone = true;

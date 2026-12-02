@@ -30,8 +30,10 @@ import {
   RotateCcw as ResetIcon,
   SkipBack,
   SkipForward,
+  AlertTriangle,
 } from 'lucide-react';
 import SpeedPopover from './SpeedPopover';
+import CaptionPopover from './CaptionPopover';
 import { PlayerController } from '../adapters/PlayerController';
 import { usePinchZoom } from '../hooks/usePinchZoom';
 import { formatTime } from '../utils/youtube';
@@ -41,7 +43,23 @@ import {
   checkSidecarHealth,
   buildConverterUrl,
   DEFAULT_FALLBACK_CONVERTER_URL,
+  VIDEO_QUALITY_OPTIONS,
 } from '../utils/sidecarClient';
+
+function resolveCaptionLangForTracks(tracks, enabled, preferredLang) {
+  if (!enabled || !Array.isArray(tracks) || tracks.length === 0) return null;
+  if (preferredLang) {
+    const exact = tracks.find((t) => t.lang === preferredLang);
+    if (exact) return exact.lang;
+    const base = String(preferredLang).toLowerCase().split('-')[0];
+    const prefix = tracks.find((t) => {
+      const l = String(t.lang || '').toLowerCase();
+      return l === base || l.startsWith(`${base}-`);
+    });
+    if (prefix) return prefix.lang;
+  }
+  return tracks[0].lang;
+}
 
 const VideoPlayer = forwardRef(function VideoPlayer(
   {
@@ -54,6 +72,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     isOnline = true,
     sidecarUrl = '',
     sidecarApiKey = '',
+    videoQuality = 'max',
+    captionsEnabled = false,
+    preferredCaptionLang = 'en',
     fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
     extractingItemId = null,
     extractProgress = null,
@@ -67,6 +88,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onPrevTrack,
     onNextTrack,
     onChangeSpeed,
+    onChangeVideoQuality,
+    onChangeCaptionPref,
+    onSubtitlesChange,
     onExitTheater,
     onReplaceWithLocalFile,
     onFetchViaSidecar,
@@ -94,6 +118,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
   const [isCssFullscreen, setIsCssFullscreen] = useState(false);
   const [interactMode, setInteractMode] = useState(false);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [captionMenuOpen, setCaptionMenuOpen] = useState(false);
+  const [subtitleTracks, setSubtitleTracks] = useState([]);
+  const [activeCaptionLang, setActiveCaptionLang] = useState(null);
 
   // 3-Tier Cascade State for Error 101/150
   const [sidecarHealth, setSidecarHealth] = useState('idle');
@@ -111,27 +138,32 @@ const VideoPlayer = forwardRef(function VideoPlayer(
   isPlayingRef.current = isPlaying;
   const speedMenuOpenRef = useRef(speedMenuOpen);
   speedMenuOpenRef.current = speedMenuOpen;
+  const captionMenuOpenRef = useRef(captionMenuOpen);
+  captionMenuOpenRef.current = captionMenuOpen;
 
   const latestPropsRef = useRef({});
   latestPropsRef.current = {
     initialTime,
     playbackSpeed,
+    captionsEnabled,
+    preferredCaptionLang,
     onStateChange,
     onTimeUpdate,
     onProgressSave,
     onEnded,
+    onSubtitlesChange,
   };
 
-  // Single canonical helper to show HUD and schedule 3.5s auto-hide (while playing & speed menu closed)
+  // Single canonical helper to show HUD and schedule 3.5s auto-hide (while playing & popovers closed)
   const showHud = useCallback(
     (durationMs = 3500) => {
       setHudVisible(true);
       clearTimeout(hudTimerRef.current);
       hudTimerRef.current = null;
-      if ((theaterMode || isFullscreen) && !speedMenuOpenRef.current) {
+      if ((theaterMode || isFullscreen) && !speedMenuOpenRef.current && !captionMenuOpenRef.current) {
         hudTimerRef.current = setTimeout(() => {
           hudTimerRef.current = null;
-          if (isPlayingRef.current && !speedMenuOpenRef.current) {
+          if (isPlayingRef.current && !speedMenuOpenRef.current && !captionMenuOpenRef.current) {
             setHudVisible(false);
           }
         }, durationMs);
@@ -154,6 +186,31 @@ const VideoPlayer = forwardRef(function VideoPlayer(
       }
     },
     [showHud]
+  );
+
+  // Pause 3.5s HUD auto-hide while the CC caption popover is open; resume when closed
+  const handleCaptionMenuOpenChange = useCallback(
+    (isOpen) => {
+      captionMenuOpenRef.current = isOpen;
+      setCaptionMenuOpen(isOpen);
+      if (isOpen) {
+        clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+        setHudVisible(true);
+      } else {
+        showHud(3500);
+      }
+    },
+    [showHud]
+  );
+
+  const handleSelectCaptionLang = useCallback(
+    (langOrNull) => {
+      setActiveCaptionLang(langOrNull || null);
+      controllerRef.current?.setSubtitleTrack(langOrNull || null);
+      onChangeCaptionPref?.(Boolean(langOrNull), langOrNull || preferredCaptionLang || 'en');
+    },
+    [onChangeCaptionPref, preferredCaptionLang]
   );
 
   const hideHud = useCallback(() => {
@@ -307,6 +364,18 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         setPlayerError(err);
         latestPropsRef.current.onStateChange?.(false, 'paused');
       },
+      onSubtitlesChange: (tracks) => {
+        const list = Array.isArray(tracks) ? tracks : [];
+        setSubtitleTracks(list);
+        const resolved = resolveCaptionLangForTracks(
+          list,
+          latestPropsRef.current.captionsEnabled,
+          latestPropsRef.current.preferredCaptionLang
+        );
+        setActiveCaptionLang(resolved);
+        controller.setSubtitleTrack(resolved);
+        latestPropsRef.current.onSubtitlesChange?.(list, resolved);
+      },
     });
 
     controllerRef.current = controller;
@@ -353,6 +422,17 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     controllerRef.current?.setPlaybackRate(playbackSpeed);
   }, [playbackSpeed]);
 
+  // Keep caption tracks synced when preference changes from Study Mode main bar or Settings
+  useEffect(() => {
+    const resolved = resolveCaptionLangForTracks(
+      subtitleTracks,
+      captionsEnabled,
+      preferredCaptionLang
+    );
+    setActiveCaptionLang(resolved);
+    controllerRef.current?.setSubtitleTrack(resolved);
+  }, [subtitleTracks, captionsEnabled, preferredCaptionLang]);
+
   // Expose canonical controller methods to App & MediaSession
   useImperativeHandle(ref, () => ({
     seekRelative(delta) {
@@ -370,6 +450,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     },
     togglePlay() {
       controllerRef.current?.togglePlay();
+    },
+    setSubtitleTrack(langOrNull) {
+      setActiveCaptionLang(langOrNull || null);
+      controllerRef.current?.setSubtitleTrack(langOrNull || null);
     },
     getCurrentTime() {
       return controllerRef.current?.getCurrentTime() || 0;
@@ -778,7 +862,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
               source?.sourceType === 'youtube' &&
               sidecarConfigured &&
               sidecarHealth === 'online' && (
-                <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-1">
+                <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-1">
                   <div className="flex rounded-lg bg-obsidian-950 p-0.5 text-[11px] font-bold">
                     <button
                       type="button"
@@ -805,10 +889,34 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                       MP3
                     </button>
                   </div>
+
+                  {sidecarFormat === 'mp4' && (
+                    <div
+                      className="flex rounded-lg bg-obsidian-950 p-0.5 text-[10px] font-bold"
+                      title="Select video resolution quality"
+                    >
+                      {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isExtracting}
+                          onClick={() => onChangeVideoQuality?.(opt.id)}
+                          className={`rounded-md px-2 py-1 transition ${
+                            videoQuality === opt.id
+                              ? 'bg-amber-500 text-black'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     disabled={isExtracting}
-                    onClick={() => onFetchViaSidecar?.(source, sidecarFormat)}
+                    onClick={() => onFetchViaSidecar?.(source, sidecarFormat, videoQuality)}
                     className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-black shadow-lg transition hover:bg-emerald-400 disabled:opacity-60"
                   >
                     {isExtracting ? (
@@ -1104,6 +1212,19 @@ const VideoPlayer = forwardRef(function VideoPlayer(
               >
                 <Hand className="h-4 w-4" />
               </button>
+
+              {/* Multi-Language CC Captions Popover (opens upward; pauses HUD auto-hide while open) */}
+              <CaptionPopover
+                tracks={subtitleTracks}
+                activeLang={activeCaptionLang}
+                variant="hud"
+                align="right"
+                onOpenChange={handleCaptionMenuOpenChange}
+                onSelectLang={(lang) => {
+                  handleSelectCaptionLang(lang);
+                  showHud(3500);
+                }}
+              />
 
               {/* Direct-Select Speed Popover (opens upward; pauses HUD auto-hide while open) */}
               <SpeedPopover

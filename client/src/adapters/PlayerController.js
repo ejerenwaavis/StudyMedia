@@ -19,6 +19,7 @@ export class PlayerController {
       onError: callbacks.onError || (() => {}),
       onProgressSave: callbacks.onProgressSave || (() => {}),
       onEnded: callbacks.onEnded || (() => {}),
+      onSubtitlesChange: callbacks.onSubtitlesChange || (() => {}),
     };
     this.adapter = null;
     this.currentSource = null;
@@ -128,7 +129,13 @@ export class PlayerController {
         this._resetPendingSeek();
         this.callbacks.onError(err);
       },
+      onSubtitlesChange: (tracks) => {
+        this.callbacks.onSubtitlesChange(Array.isArray(tracks) ? tracks : []);
+      },
     };
+
+    // Reset subtitle list on new track load (HTML5Adapter will emit tracks if present)
+    this.callbacks.onSubtitlesChange([]);
 
     this.adapter = this._createAdapter(source, adapterCallbacks);
     await this.adapter.load(source, startTime, playbackRate);
@@ -196,6 +203,18 @@ export class PlayerController {
 
   setPlaybackRate(rate) {
     this.adapter?.setPlaybackRate(rate);
+  }
+
+  getSubtitleTracks() {
+    return typeof this.adapter?.getSubtitleTracks === 'function'
+      ? this.adapter.getSubtitleTracks()
+      : [];
+  }
+
+  setSubtitleTrack(langOrNull) {
+    if (typeof this.adapter?.setSubtitleTrack === 'function') {
+      this.adapter.setSubtitleTrack(langOrNull);
+    }
   }
 
   getCurrentTime() {

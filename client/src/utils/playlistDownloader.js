@@ -66,6 +66,7 @@ export class SequentialPlaylistDownloader {
     playlistId,
     items,
     format = 'mp4',
+    quality = 'max',
     sidecarUrl,
     sidecarApiKey,
     onlyItemIds = null,
@@ -177,6 +178,7 @@ export class SequentialPlaylistDownloader {
             apiKey: sidecarApiKey,
             url,
             format,
+            quality,
             signal,
             onProgress: (prog) => {
               onStateUpdate?.({
@@ -216,6 +218,7 @@ export class SequentialPlaylistDownloader {
             blob: result.blob,
             thumbnailDataUrl: item.thumbnail || info.thumbnailDataUrl || null,
             duration: info.duration > 0 ? info.duration : item.duration || 0,
+            subtitles: result.subtitles || [],
           });
 
           completed += 1;
@@ -228,6 +231,7 @@ export class SequentialPlaylistDownloader {
             sizeBytes: result.sizeBytes,
             thumbnail: item.thumbnail || info.thumbnailDataUrl || null,
             duration: info.duration > 0 ? info.duration : item.duration || 0,
+            hasSubtitles: (result.subtitles?.length || 0) > 0,
             downloadError: null,
           });
 

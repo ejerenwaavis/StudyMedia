@@ -34,6 +34,7 @@ import QueuePanel from './components/QueuePanel';
 import CarControlDeck from './components/CarControlDeck';
 import SettingsModal from './components/SettingsModal';
 import SpeedPopover from './components/SpeedPopover';
+import CaptionPopover from './components/CaptionPopover';
 import AuthGate from './components/AuthGate';
 import { useMediaSession } from './hooks/useMediaSession';
 import { useWakeLock } from './hooks/useWakeLock';
@@ -69,6 +70,9 @@ import {
   extractViaSidecar,
   loadSidecarConfig,
   saveSidecarConfig,
+  loadPreferredQuality,
+  savePreferredQuality,
+  normalizeVideoQuality,
   DEFAULT_FALLBACK_CONVERTER_URL,
 } from './utils/sidecarClient';
 import { SequentialPlaylistDownloader } from './utils/playlistDownloader';
@@ -420,6 +424,15 @@ export default function App() {
 
   const [sidecarUrl, setSidecarUrl] = useState(initialSidecar.sidecarUrl);
   const [sidecarApiKey, setSidecarApiKey] = useState(initialSidecar.sidecarApiKey);
+  const [videoQuality, setVideoQuality] = useState(() => loadPreferredQuality());
+  const [captionsEnabled, setCaptionsEnabled] = useState(
+    initialLocal?.captionsEnabled !== undefined ? Boolean(initialLocal.captionsEnabled) : false
+  );
+  const [preferredCaptionLang, setPreferredCaptionLang] = useState(
+    initialLocal?.preferredCaptionLang || 'en'
+  );
+  const [activeSubtitleTracks, setActiveSubtitleTracks] = useState([]);
+  const [activeCaptionLang, setActiveCaptionLang] = useState(null);
   const [fallbackConverterUrl, setFallbackConverterUrl] = useState(
     initialSidecar.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL
   );
@@ -582,6 +595,8 @@ export default function App() {
           autoPlayNext,
           offlineStorageCapMB,
           autoCleanupWatched,
+          captionsEnabled,
+          preferredCaptionLang,
           audioOnlyMode,
         })
       );
@@ -602,13 +617,19 @@ export default function App() {
     autoPlayNext,
     offlineStorageCapMB,
     autoCleanupWatched,
+    captionsEnabled,
+    preferredCaptionLang,
     audioOnlyMode,
   ]);
 
-  // Persist Sidecar & Tier 2 Fallback Converter config in localStorage
+  // Persist Sidecar & Tier 2 Fallback Converter config + preferred HD quality in localStorage
   useEffect(() => {
     saveSidecarConfig({ sidecarUrl, sidecarApiKey, fallbackConverterUrl });
   }, [sidecarUrl, sidecarApiKey, fallbackConverterUrl]);
+
+  useEffect(() => {
+    savePreferredQuality(videoQuality);
+  }, [videoQuality]);
 
   // Listen for PWA install prompt
   useEffect(() => {
@@ -1363,7 +1384,7 @@ export default function App() {
 
   // Upgrade an existing item (e.g. Error 101/150 restricted video) to a local IndexedDB copy
   const handleReplaceWithLocalFile = useCallback(
-    async (targetItem, file) => {
+    async (targetItem, file, subtitles = []) => {
       if (!targetItem || !file) return;
       setLocalImportProgress({ current: 1, total: 1, fileName: file.name });
       try {
@@ -1374,6 +1395,8 @@ export default function App() {
           await deleteMediaFile(targetItem.localBlobId).catch(() => {});
         }
 
+        const cleanSubs = Array.isArray(subtitles) ? subtitles : [];
+
         await saveMediaFile({
           id: blobId,
           fileName: file.name,
@@ -1382,6 +1405,7 @@ export default function App() {
           blob: file,
           thumbnailDataUrl: targetItem.thumbnail || info.thumbnailDataUrl || null,
           duration: info.duration > 0 ? info.duration : targetItem.duration || 0,
+          subtitles: cleanSubs,
         });
 
         updateItemAcrossAll(targetItem.id, (i) => ({
@@ -1393,6 +1417,7 @@ export default function App() {
           sizeBytes: file.size,
           thumbnail: i.thumbnail || info.thumbnailDataUrl || null,
           duration: info.duration > 0 ? info.duration : i.duration,
+          hasSubtitles: cleanSubs.length > 0,
           downloadError: null,
           lastWatchedAt: new Date().toISOString(),
         }));
@@ -1405,7 +1430,14 @@ export default function App() {
         });
 
         setActiveItemId(targetItem.id);
-        showNotice(`Upgraded "${targetItem.title}" to Offline Ready local playback!`, 'success');
+        showNotice(
+          cleanSubs.length > 0
+            ? `Upgraded "${targetItem.title}" offline with ${cleanSubs.length} caption track${
+                cleanSubs.length === 1 ? '' : 's'
+              }!`
+            : `Upgraded "${targetItem.title}" to Offline Ready local playback!`,
+          'success'
+        );
       } catch (err) {
         showNotice(err?.message || 'Could not import local replacement file.', 'error');
       } finally {
@@ -1417,12 +1449,14 @@ export default function App() {
 
   // Pull a single YouTube lecture via the user's private Home Sidecar straight into IndexedDB
   const handleFetchViaSidecar = useCallback(
-    async (targetItem, format = 'mp4') => {
+    async (targetItem, format = 'mp4', qualityOverride = null) => {
       const url = getExternalUrl(targetItem);
       if (!url || !sidecarConfigured) {
         showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
         return;
       }
+
+      const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
 
       setExtractingItemId(targetItem.id);
       setExtractError((prev) => (prev?.itemId === targetItem.id ? null : prev));
@@ -1442,13 +1476,19 @@ export default function App() {
         receivedBytes: 0,
         totalBytes: 0,
       });
-      showNotice(`Starting ${format.toUpperCase()} extraction on Home Sidecar...`, 'info');
+      showNotice(
+        `Starting ${format.toUpperCase()}${
+          format === 'mp4' ? ` (${effectiveQuality === 'max' ? 'Max HD' : effectiveQuality})` : ''
+        } extraction on Home Sidecar...`,
+        'info'
+      );
       try {
         const result = await extractViaSidecar({
           baseUrl: sidecarUrl,
           apiKey: sidecarApiKey,
           url,
           format,
+          quality: effectiveQuality,
           onProgress: (prog) => setExtractProgress(prog),
         });
 
@@ -1464,7 +1504,7 @@ export default function App() {
         });
 
         const fileLike = new File([result.blob], result.fileName, { type: result.mimeType });
-        await handleReplaceWithLocalFile(targetItem, fileLike);
+        await handleReplaceWithLocalFile(targetItem, fileLike, result.subtitles || []);
         setTimeout(() => {
           playerRef.current?.play?.();
         }, 250);
@@ -1478,12 +1518,19 @@ export default function App() {
         setExtractProgress(null);
       }
     },
-    [sidecarConfigured, sidecarUrl, sidecarApiKey, handleReplaceWithLocalFile, showNotice]
+    [
+      sidecarConfigured,
+      sidecarUrl,
+      sidecarApiKey,
+      videoQuality,
+      handleReplaceWithLocalFile,
+      showNotice,
+    ]
   );
 
   // --- Sequential Offline Playlist Downloader ---
   const handleStartPlaylistDownload = useCallback(
-    async (playlist, format = 'mp4') => {
+    async (playlist, format = 'mp4', qualityOverride = null) => {
       if (!playlist) return;
       const downloader = playlistDownloaderRef.current;
       if (downloader.isRunning()) {
@@ -1491,10 +1538,13 @@ export default function App() {
         return;
       }
 
+      const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
+
       const result = await downloader.start({
         playlistId: playlist.id,
         items: playlist.items,
         format,
+        quality: effectiveQuality,
         sidecarUrl,
         sidecarApiKey,
         onPreflightFailed: (message) => {
@@ -1543,7 +1593,7 @@ export default function App() {
         );
       }
     },
-    [sidecarUrl, sidecarApiKey, showNotice, updateItemAcrossAll]
+    [sidecarUrl, sidecarApiKey, videoQuality, showNotice, updateItemAcrossAll]
   );
 
   const handleTogglePausePlaylistDownload = useCallback(() => {
@@ -1697,6 +1747,7 @@ export default function App() {
                 items: newlyAdded,
                 onlyItemIds: newlyAdded.map((i) => i.id),
                 format: dlFormat,
+                quality: videoQuality,
                 sidecarUrl,
                 sidecarApiKey,
                 silentPreflight: true,
@@ -1745,6 +1796,7 @@ export default function App() {
       sidecarConfigured,
       sidecarUrl,
       sidecarApiKey,
+      videoQuality,
       ensureStorageUnderCap,
       upsertHistoryItems,
       updateItemAcrossAll,
@@ -2264,6 +2316,21 @@ export default function App() {
     setIsPlaying(playing);
   }, []);
 
+  const handleChangeVideoQuality = useCallback((nextQuality) => {
+    setVideoQuality(normalizeVideoQuality(nextQuality));
+  }, []);
+
+  const handleChangeCaptionPref = useCallback((enabled, lang) => {
+    setCaptionsEnabled(Boolean(enabled));
+    if (lang) setPreferredCaptionLang(lang);
+    setActiveCaptionLang(enabled ? lang || null : null);
+  }, []);
+
+  const handleSubtitlesChange = useCallback((tracks, resolvedLang) => {
+    setActiveSubtitleTracks(Array.isArray(tracks) ? tracks : []);
+    setActiveCaptionLang(resolvedLang || null);
+  }, []);
+
   const handleCycleInterval = () => {
     const idx = INTERVAL_PRESETS.indexOf(seekInterval);
     const next = INTERVAL_PRESETS[(idx + 1) % INTERVAL_PRESETS.length];
@@ -2326,6 +2393,8 @@ export default function App() {
     currentUser: auth?.user || null,
     isOnline,
     sidecarConfigured,
+    videoQuality,
+    onChangeVideoQuality: handleChangeVideoQuality,
     r2Configured,
     r2Transfer,
     fallbackConverterUrl,
@@ -2674,6 +2743,9 @@ export default function App() {
                   isOnline={isOnline}
                   sidecarUrl={sidecarUrl}
                   sidecarApiKey={sidecarApiKey}
+                  videoQuality={videoQuality}
+                  captionsEnabled={captionsEnabled}
+                  preferredCaptionLang={preferredCaptionLang}
                   fallbackConverterUrl={fallbackConverterUrl}
                   extractingItemId={extractingItemId}
                   extractProgress={extractProgress}
@@ -2685,6 +2757,9 @@ export default function App() {
                   onPrevTrack={handlePrevTrack}
                   onNextTrack={handleNextTrack}
                   onChangeSpeed={handleSelectSpeed}
+                  onChangeVideoQuality={handleChangeVideoQuality}
+                  onChangeCaptionPref={handleChangeCaptionPref}
+                  onSubtitlesChange={handleSubtitlesChange}
                   onTimeUpdate={(cur, dur) => {
                     setCurrentTime(cur);
                     if (dur > 0) setDuration(dur);
@@ -2723,6 +2798,9 @@ export default function App() {
                     isOnline={isOnline}
                     sidecarUrl={sidecarUrl}
                     sidecarApiKey={sidecarApiKey}
+                    videoQuality={videoQuality}
+                    captionsEnabled={captionsEnabled}
+                    preferredCaptionLang={preferredCaptionLang}
                     fallbackConverterUrl={fallbackConverterUrl}
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
@@ -2734,6 +2812,9 @@ export default function App() {
                     onPrevTrack={handlePrevTrack}
                     onNextTrack={handleNextTrack}
                     onChangeSpeed={handleSelectSpeed}
+                    onChangeVideoQuality={handleChangeVideoQuality}
+                    onChangeCaptionPref={handleChangeCaptionPref}
+                    onSubtitlesChange={handleSubtitlesChange}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);
@@ -2855,6 +2936,17 @@ export default function App() {
                       {seekInterval}s
                     </button>
 
+                    <CaptionPopover
+                      tracks={activeSubtitleTracks}
+                      activeLang={activeCaptionLang}
+                      variant="study"
+                      align="right"
+                      onSelectLang={(lang) => {
+                        handleChangeCaptionPref(Boolean(lang), lang || preferredCaptionLang || 'en');
+                        playerRef.current?.setSubtitleTrack?.(lang || null);
+                      }}
+                    />
+
                     <SpeedPopover
                       speed={playbackSpeed}
                       variant="study"
@@ -2927,6 +3019,9 @@ export default function App() {
                     isOnline={isOnline}
                     sidecarUrl={sidecarUrl}
                     sidecarApiKey={sidecarApiKey}
+                    videoQuality={videoQuality}
+                    captionsEnabled={captionsEnabled}
+                    preferredCaptionLang={preferredCaptionLang}
                     fallbackConverterUrl={fallbackConverterUrl}
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
@@ -2938,6 +3033,9 @@ export default function App() {
                     onPrevTrack={handlePrevTrack}
                     onNextTrack={handleNextTrack}
                     onChangeSpeed={handleSelectSpeed}
+                    onChangeVideoQuality={handleChangeVideoQuality}
+                    onChangeCaptionPref={handleChangeCaptionPref}
+                    onSubtitlesChange={handleSubtitlesChange}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);
@@ -3003,6 +3101,7 @@ export default function App() {
         currentUser={auth?.user || null}
         sidecarUrl={sidecarUrl}
         sidecarApiKey={sidecarApiKey}
+        videoQuality={videoQuality}
         fallbackConverterUrl={fallbackConverterUrl}
         onClearOfflineMedia={handleClearOfflineMedia}
         onSignOut={handleSignOut}
@@ -3018,6 +3117,7 @@ export default function App() {
           setWorkspaceId(next.workspaceId);
           setSidecarUrl(next.sidecarUrl || '');
           setSidecarApiKey(next.sidecarApiKey || '');
+          if (next.videoQuality) setVideoQuality(normalizeVideoQuality(next.videoQuality));
           setFallbackConverterUrl(next.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL);
           syncSettingsToServer({
             seekInterval: next.seekInterval,

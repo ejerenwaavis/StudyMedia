@@ -54,7 +54,11 @@ import {
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
 import { getExternalUrl, isAudioItem, TRUSTED_DOWNLOADERS } from '../utils/sourceDetector';
-import { buildConverterUrl, DEFAULT_FALLBACK_CONVERTER_URL } from '../utils/sidecarClient';
+import {
+  buildConverterUrl,
+  DEFAULT_FALLBACK_CONVERTER_URL,
+  VIDEO_QUALITY_OPTIONS,
+} from '../utils/sidecarClient';
 
 const VIEW_MODE_KEY = 'studymedia_queue_view_v1';
 
@@ -116,6 +120,7 @@ function SortableQueueCard({
   onOpenExternalConverter,
   onTriggerReplaceFile,
   onFetchViaSidecar,
+  videoQuality = 'max',
   tab,
 }) {
   const itemId = item.id || item.videoId;
@@ -348,9 +353,9 @@ function SortableQueueCard({
                 <button
                   type="button"
                   disabled={isExtracting}
-                  onClick={() => onFetchViaSidecar?.(item, 'mp4')}
+                  onClick={() => onFetchViaSidecar?.(item, 'mp4', videoQuality)}
                   className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-60"
-                  title="Extract via Home Sidecar directly to IndexedDB"
+                  title={`Extract via Home Sidecar (${videoQuality === 'max' ? 'Max HD' : videoQuality}) directly to IndexedDB`}
                 >
                   {isExtracting ? (
                     <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -563,6 +568,8 @@ export default function QueuePanel({
   currentUser = null,
   isOnline = true,
   sidecarConfigured = false,
+  videoQuality = 'max',
+  onChangeVideoQuality,
   r2Configured = false,
   r2Transfer = null,
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
@@ -1162,38 +1169,64 @@ export default function QueuePanel({
           )}
 
           {!isBatchActiveForThisPlaylist && pendingYouTubeCount > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-1.5">
-              <div className="flex rounded-lg bg-obsidian-950 p-0.5 text-[10px] font-bold">
-                <button
-                  type="button"
-                  onClick={() => setBatchFormat('mp4')}
-                  className={`rounded-md px-2 py-1 transition ${
-                    batchFormat === 'mp4'
-                      ? 'bg-emerald-500 text-black'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  MP4
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBatchFormat('mp3')}
-                  className={`rounded-md px-2 py-1 transition ${
-                    batchFormat === 'mp3'
-                      ? 'bg-emerald-500 text-black'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  MP3
-                </button>
+            <div className="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex rounded-lg bg-obsidian-950 p-0.5 text-[10px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setBatchFormat('mp4')}
+                    className={`rounded-md px-2 py-1 transition ${
+                      batchFormat === 'mp4'
+                        ? 'bg-emerald-500 text-black'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    MP4
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBatchFormat('mp3')}
+                    className={`rounded-md px-2 py-1 transition ${
+                      batchFormat === 'mp3'
+                        ? 'bg-emerald-500 text-black'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    MP3
+                  </button>
+                </div>
+
+                {batchFormat === 'mp4' && (
+                  <div
+                    className="flex rounded-lg bg-obsidian-950 p-0.5 text-[10px] font-bold"
+                    title="Select video quality for MP4 downloads"
+                  >
+                    {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeVideoQuality?.(opt.id)}
+                        className={`rounded-md px-1.5 py-1 transition ${
+                          videoQuality === opt.id
+                            ? 'bg-amber-500 text-black'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
+
               <button
                 type="button"
                 disabled={Boolean(batchDownload)}
                 onClick={() =>
-                  activePlaylist && onStartPlaylistDownload?.(activePlaylist, batchFormat)
+                  activePlaylist &&
+                  onStartPlaylistDownload?.(activePlaylist, batchFormat, videoQuality)
                 }
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25 disabled:opacity-40"
               >
                 <Download className="h-3.5 w-3.5" />
                 Download Playlist Offline ({pendingYouTubeCount})
@@ -1262,6 +1295,7 @@ export default function QueuePanel({
                     onOpenExternalConverter={handleOpenExternalConverter}
                     onTriggerReplaceFile={triggerReplaceFile}
                     onFetchViaSidecar={onFetchViaSidecar}
+                    videoQuality={videoQuality}
                     tab="queue"
                   />
                 );
@@ -1304,6 +1338,7 @@ export default function QueuePanel({
                 onOpenExternalConverter={handleOpenExternalConverter}
                 onTriggerReplaceFile={triggerReplaceFile}
                 onFetchViaSidecar={onFetchViaSidecar}
+                videoQuality={videoQuality}
                 tab="history"
               />
             );

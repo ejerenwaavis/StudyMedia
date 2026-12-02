@@ -16,8 +16,8 @@ const API_KEY = (process.env.API_KEY || '').trim();
 const YT_DLP_BIN = (process.env.YT_DLP_PATH || 'yt-dlp').trim();
 const FFMPEG_LOCATION = (process.env.FFMPEG_PATH || '').trim();
 const MAX_CONCURRENT_JOBS = Number(process.env.MAX_CONCURRENT_JOBS) || 2;
-const MAX_FILESIZE = process.env.MAX_FILESIZE || '1G';
-const EXTRACT_TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS) || 600_000; // 10 minutes
+const MAX_FILESIZE = process.env.MAX_FILESIZE || '1.5G';
+const EXTRACT_TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS) || 900_000; // 15 minutes
 const JOB_TTL_MS = 15 * 60_000; // 15 minutes for finished/abandoned jobs
 
 const DEFAULT_ORIGINS = ['https://studymedia.aceddivision.com', 'http://localhost:5173'];
@@ -187,12 +187,22 @@ function findJobOutputFile(jobId, preferredExt) {
   const expected = path.join(tmpDir, `studymedia-${jobId}.${preferredExt}`);
   if (fs.existsSync(expected)) return expected;
 
-  // Fallback: locate any completed file matching studymedia-<jobId>.* (excluding .part/.ytdl)
+  // Fallback: locate any completed media file matching studymedia-<jobId>.* (excluding temp & subtitle files)
   try {
     const prefix = `studymedia-${jobId}.`;
     const candidates = fs
       .readdirSync(tmpDir)
-      .filter((f) => f.startsWith(prefix) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+      .filter(
+        (f) =>
+          f.startsWith(prefix) &&
+          !f.endsWith('.part') &&
+          !f.endsWith('.ytdl') &&
+          !f.endsWith('.vtt') &&
+          !f.endsWith('.srt') &&
+          !f.endsWith('.ass') &&
+          !f.endsWith('.ttml') &&
+          !f.endsWith('.json')
+      );
     if (candidates.length > 0) {
       return path.join(tmpDir, candidates[0]);
     }
@@ -202,8 +212,86 @@ function findJobOutputFile(jobId, preferredExt) {
   return null;
 }
 
-function buildYtDlpArgs(url, format, outTemplate) {
+function formatSubtitleLabel(rawLang) {
+  const lang = String(rawLang || '').trim();
+  const known = {
+    en: 'English',
+    'en-US': 'English (US)',
+    'en-GB': 'English (UK)',
+    'en-CA': 'English (CA)',
+    'en-AU': 'English (AU)',
+    'en-orig': 'English (Original)',
+    es: 'Spanish',
+    'es-419': 'Spanish (Latin America)',
+    'es-ES': 'Spanish (Spain)',
+    'es-MX': 'Spanish (Mexico)',
+    'es-US': 'Spanish (US)',
+    'es-orig': 'Spanish (Original)',
+  };
+  if (known[lang]) return known[lang];
+  try {
+    const dn = new Intl.DisplayNames(['en'], { type: 'language' });
+    const base = lang.replace(/-orig$/i, '');
+    const display = dn.of(base);
+    if (display && display !== base) {
+      return /-orig$/i.test(lang) ? `${display} (Original)` : display;
+    }
+  } catch {
+    // fallback below
+  }
+  return lang.toUpperCase();
+}
+
+function collectJobSubtitles(jobId) {
+  const tmpDir = os.tmpdir();
+  const prefix = `studymedia-${jobId}.`;
+  const subtitles = [];
+  const seenLangs = new Set();
+
+  try {
+    const files = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.startsWith(prefix) && f.toLowerCase().endsWith('.vtt'))
+      .sort((a, b) => {
+        // Prefer clean base codes (en.vtt, es.vtt) before regional/auto variants
+        if (a.length !== b.length) return a.length - b.length;
+        return a.localeCompare(b);
+      });
+
+    for (const file of files) {
+      const middle = file.slice(prefix.length, -4); // strip prefix & ".vtt"
+      const lang = middle || 'en';
+      if (seenLangs.has(lang)) continue;
+
+      const fullPath = path.join(tmpDir, file);
+      const vtt = fs.readFileSync(fullPath, 'utf8');
+      if (!vtt || !vtt.trim()) continue;
+
+      seenLangs.add(lang);
+      subtitles.push({
+        lang,
+        label: formatSubtitleLabel(lang),
+        vtt,
+      });
+      if (subtitles.length >= 8) break;
+    }
+  } catch {
+    // Gracefully ignore subtitle read issues
+  }
+
+  return subtitles;
+}
+
+function normalizeQuality(raw) {
+  const val = String(raw || '').toLowerCase().trim();
+  if (val === '1080p' || val === '720p' || val === 'max') return val;
+  return 'max';
+}
+
+function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = true) {
   const isAudio = format === 'mp3';
+  const safeQuality = normalizeQuality(quality);
+
   const baseArgs = [
     '--newline',
     '--progress',
@@ -215,31 +303,54 @@ function buildYtDlpArgs(url, format, outTemplate) {
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
   ];
 
-  // Explicit '--' end-of-options separator before URL
-  return isAudio
+  if (isAudio) {
+    return [
+      ...baseArgs,
+      '-x',
+      '--audio-format',
+      'mp3',
+      '--audio-quality',
+      '0',
+      '-o',
+      outTemplate,
+      '--',
+      url,
+    ];
+  }
+
+  // Separate best video + best audio merged cleanly via ffmpeg for crisp HD playback & zoom
+  const formatSelector =
+    safeQuality === '720p'
+      ? 'bv*[height<=720]+ba/b[height<=720]'
+      : safeQuality === '1080p'
+      ? 'bv*[height<=1080]+ba/b[height<=1080]'
+      : 'bv*+ba/b';
+
+  const subtitleArgs = includeSubtitles
     ? [
-        ...baseArgs,
-        '-x',
-        '--audio-format',
-        'mp3',
-        '--audio-quality',
-        '0',
-        '-o',
-        outTemplate,
-        '--',
-        url,
+        '--write-subs',
+        '--write-auto-subs',
+        '--sub-langs',
+        'en,en-US,en-GB,en-orig,es,es-419,es-ES,es-orig',
+        '--sub-format',
+        'vtt/best',
+        '--sleep-subtitles',
+        '1',
       ]
-    : [
-        ...baseArgs,
-        '-f',
-        'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best',
-        '--merge-output-format',
-        'mp4',
-        '-o',
-        outTemplate,
-        '--',
-        url,
-      ];
+    : [];
+
+  return [
+    ...baseArgs,
+    '-f',
+    formatSelector,
+    '--merge-output-format',
+    'mp4',
+    ...subtitleArgs,
+    '-o',
+    outTemplate,
+    '--',
+    url,
+  ];
 }
 
 function terminateProc(proc) {
@@ -349,17 +460,18 @@ function attachLineReader(stream, onLine) {
   });
 }
 
-function startExtractionJob({ url, format }) {
+function startExtractionJob({ url, format, quality = 'max' }) {
   const isAudio = format === 'mp3';
   const ext = isAudio ? 'mp3' : 'mp4';
+  const safeQuality = normalizeQuality(quality);
   const jobId = crypto.randomBytes(8).toString('hex');
   const outTemplate = path.join(os.tmpdir(), `studymedia-${jobId}.%(ext)s`);
-  const args = buildYtDlpArgs(url, ext, outTemplate);
 
   const job = {
     id: jobId,
     url,
     format: ext,
+    quality: safeQuality,
     isAudio,
     state: 'queued', // 'queued' | 'downloading' | 'merging' | 'ready' | 'error' | 'cancelled'
     percent: 0,
@@ -370,6 +482,7 @@ function startExtractionJob({ url, format }) {
     hintError: null,
     filePath: null,
     fileSize: 0,
+    subtitles: [],
     streamCount: 0,
     stderrLines: [],
     createdAt: Date.now(),
@@ -390,10 +503,6 @@ function startExtractionJob({ url, format }) {
   jobs.set(jobId, job);
   activeJobs += 1;
 
-  console.log(`[Job ${jobId}] Starting ${ext.toUpperCase()} extraction: ${url}`);
-  const proc = spawn(YT_DLP_BIN, args, { windowsHide: true });
-  job.proc = proc;
-
   job.killTimer = setTimeout(() => {
     if (job.state === 'ready' || job.state === 'error' || job.state === 'cancelled') return;
     console.error(`[Job ${jobId}] Timed out after ${Math.round(EXTRACT_TIMEOUT_MS / 1000)}s`);
@@ -402,81 +511,120 @@ function startExtractionJob({ url, format }) {
     job.error = `Extraction timed out after ${Math.round(EXTRACT_TIMEOUT_MS / 60_000)} minutes`;
     job.completedAt = Date.now();
     job.updatedAt = Date.now();
-    terminateProc(proc);
+    terminateProc(job.proc);
     releaseJob();
     cleanupJobFiles(jobId);
   }, EXTRACT_TIMEOUT_MS);
 
-  attachLineReader(proc.stdout, (line) => parseYtDlpLine(job, line, false));
-  attachLineReader(proc.stderr, (line) => parseYtDlpLine(job, line, true));
+  const launchAttempt = (includeSubtitles) => {
+    const args = buildYtDlpArgs(url, ext, safeQuality, outTemplate, includeSubtitles);
+    console.log(
+      `[Job ${jobId}] Starting ${ext.toUpperCase()} (${isAudio ? 'audio-0' : safeQuality}${
+        includeSubtitles && !isAudio ? ', subs' : ', no-subs'
+      }) extraction: ${url}`
+    );
 
-  proc.on('error', (err) => {
-    clearTimeout(job.killTimer);
-    releaseJob();
-    cleanupJobFiles(jobId);
-    console.error(`[Job ${jobId}] Failed to spawn yt-dlp:`, err.message);
-    job.state = 'error';
-    job.phase = 'Launch failed';
-    job.error = `yt-dlp failed to launch: ${err.message}`;
-    job.completedAt = Date.now();
-    job.updatedAt = Date.now();
-  });
+    const proc = spawn(YT_DLP_BIN, args, { windowsHide: true });
+    job.proc = proc;
 
-  proc.on('close', (code) => {
-    clearTimeout(job.killTimer);
-    releaseJob();
-    job.proc = null;
+    attachLineReader(proc.stdout, (line) => parseYtDlpLine(job, line, false));
+    attachLineReader(proc.stderr, (line) => parseYtDlpLine(job, line, true));
 
-    if (job.state === 'cancelled' || job.state === 'error') {
+    proc.on('error', (err) => {
+      clearTimeout(job.killTimer);
+      releaseJob();
       cleanupJobFiles(jobId);
-      return;
-    }
-
-    const foundFile = code === 0 ? findJobOutputFile(jobId, ext) : null;
-    if (code !== 0 || !foundFile) {
-      const tailStderr = job.stderrLines
-        .filter((l) => !/^WARNING:/i.test(l))
-        .slice(-3)
-        .join(' | ');
-      const fallbackStderr = job.stderrLines.slice(-3).join(' | ');
-      const detail =
-        job.hintError ||
-        tailStderr ||
-        fallbackStderr ||
-        (code === 0
-          ? `yt-dlp finished but output file was not created (likely exceeded MAX_FILESIZE ${MAX_FILESIZE})`
-          : `yt-dlp exited with code ${code}`);
-
-      console.error(`[Job ${jobId}] Failed (code ${code}): ${detail}`);
-      cleanupJobFiles(jobId);
+      console.error(`[Job ${jobId}] Failed to spawn yt-dlp:`, err.message);
       job.state = 'error';
-      job.phase = 'Failed';
-      job.error = detail.slice(0, 400);
+      job.phase = 'Launch failed';
+      job.error = `yt-dlp failed to launch: ${err.message}`;
       job.completedAt = Date.now();
       job.updatedAt = Date.now();
-      return;
-    }
+    });
 
-    let fileSize = 0;
-    try {
-      fileSize = fs.statSync(foundFile).size;
-    } catch {
-      fileSize = 0;
-    }
+    proc.on('close', (code) => {
+      job.proc = null;
 
-    job.filePath = foundFile;
-    job.fileSize = fileSize;
-    job.state = 'ready';
-    job.percent = 100;
-    job.speed = null;
-    job.eta = null;
-    job.phase = 'Ready';
-    job.completedAt = Date.now();
-    job.updatedAt = Date.now();
-    console.log(
-      `[Job ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB) -> ${path.basename(foundFile)}`
-    );
-  });
+      if (job.state === 'cancelled' || job.state === 'error') {
+        clearTimeout(job.killTimer);
+        releaseJob();
+        cleanupJobFiles(jobId);
+        return;
+      }
+
+      // Even if yt-dlp returned non-zero because a subtitle language was rate-limited,
+      // succeed gracefully whenever the merged media file itself was created cleanly!
+      const foundFile = findJobOutputFile(jobId, ext);
+      let fileSize = 0;
+      if (foundFile) {
+        try {
+          fileSize = fs.statSync(foundFile).size;
+        } catch {
+          fileSize = 0;
+        }
+      }
+
+      // If YouTube rate-limited subtitles BEFORE downloading the video, automatically retry video-only!
+      const combinedErr = `${job.hintError || ''} ${job.stderrLines.join(' ')}`;
+      if ((!foundFile || fileSize <= 0) && includeSubtitles && !isAudio && /subtitles?/i.test(combinedErr)) {
+        console.warn(`[Job ${jobId}] Subtitle fetch hit YouTube error — retrying HD video without subtitles...`);
+        job.hintError = null;
+        job.stderrLines = [];
+        job.streamCount = 0;
+        job.percent = 0;
+        job.phase = 'Retrying HD video (skipping rate-limited captions)...';
+        launchAttempt(false);
+        return;
+      }
+
+      clearTimeout(job.killTimer);
+      releaseJob();
+
+      if (!foundFile || fileSize <= 0) {
+        const tailStderr = job.stderrLines
+          .filter((l) => !/^WARNING:/i.test(l))
+          .slice(-3)
+          .join(' | ');
+        const fallbackStderr = job.stderrLines.slice(-3).join(' | ');
+        const detail =
+          job.hintError ||
+          tailStderr ||
+          fallbackStderr ||
+          (code === 0
+            ? `yt-dlp finished but output file was not created (likely exceeded MAX_FILESIZE ${MAX_FILESIZE})`
+            : `yt-dlp exited with code ${code}`);
+
+        console.error(`[Job ${jobId}] Failed (code ${code}): ${detail}`);
+        cleanupJobFiles(jobId);
+        job.state = 'error';
+        job.phase = 'Failed';
+        job.error = detail.slice(0, 400);
+        job.completedAt = Date.now();
+        job.updatedAt = Date.now();
+        return;
+      }
+
+      const extractedSubtitles = isAudio ? [] : collectJobSubtitles(jobId);
+
+      job.filePath = foundFile;
+      job.fileSize = fileSize;
+      job.subtitles = extractedSubtitles;
+      job.state = 'ready';
+      job.percent = 100;
+      job.speed = null;
+      job.eta = null;
+      job.phase = 'Ready';
+      job.completedAt = Date.now();
+      job.updatedAt = Date.now();
+      console.log(
+        `[Job ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB, ${
+          extractedSubtitles.length
+        } caption track${extractedSubtitles.length === 1 ? '' : 's'}) -> ${path.basename(foundFile)}`
+      );
+    });
+  };
+
+  launchAttempt(!isAudio);
 
   return job;
 }
@@ -522,19 +670,21 @@ app.post('/extract/start', requireApiKey, (req, res) => {
       .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
   }
 
-  const { url, format = 'mp4' } = req.body || {};
+  const { url, format = 'mp4', quality = 'max' } = req.body || {};
   if (!isValidYouTubeUrl(url)) {
     return res.status(400).json({ error: 'Invalid YouTube URL' });
   }
 
   const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
-  const job = startExtractionJob({ url, format: cleanFormat });
+  const cleanQuality = normalizeQuality(quality);
+  const job = startExtractionJob({ url, format: cleanFormat, quality: cleanQuality });
 
   return res.status(202).json({
     jobId: job.id,
     state: job.state,
     percent: job.percent,
     phase: job.phase,
+    quality: job.quality,
   });
 });
 
@@ -555,6 +705,29 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     error: job.error,
     fileSize: job.fileSize,
     format: job.format,
+    quality: job.quality,
+    subtitles:
+      job.state === 'ready'
+        ? (job.subtitles || []).map(({ lang, label }) => ({ lang, label }))
+        : [],
+  });
+});
+
+// Step 2b: Retrieve extracted multi-language WebVTT subtitle tracks before download cleanup
+app.get('/extract/subtitles/:jobId', requireApiKey, (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'Extraction job not found or expired' });
+  }
+  if (job.state !== 'ready') {
+    return res.status(409).json({
+      error: job.error || `Job is not ready yet (state: ${job.state})`,
+    });
+  }
+
+  return res.json({
+    jobId: job.id,
+    subtitles: (job.subtitles || []).map(({ lang, label, vtt }) => ({ lang, label, vtt })),
   });
 });
 

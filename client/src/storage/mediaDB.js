@@ -32,9 +32,20 @@ export async function saveMediaFile({
   blob,
   thumbnailDataUrl = null,
   duration = 0,
+  subtitles = [],
   createdAt = new Date().toISOString(),
 }) {
   const db = await getDB();
+  const cleanSubtitles = Array.isArray(subtitles)
+    ? subtitles
+        .filter((s) => s && typeof s.vtt === 'string' && s.vtt.trim().length > 0)
+        .map((s) => ({
+          lang: String(s.lang || 'en').trim(),
+          label: String(s.label || s.lang || 'English').trim(),
+          vtt: s.vtt,
+        }))
+    : [];
+
   const record = {
     id,
     fileName: fileName || 'local-media',
@@ -43,6 +54,7 @@ export async function saveMediaFile({
     blob,
     thumbnailDataUrl,
     duration: Number.isFinite(duration) ? duration : 0,
+    subtitles: cleanSubtitles,
     createdAt,
   };
   await db.put(STORE_NAME, record);

@@ -5,6 +5,33 @@
 
 export const DEFAULT_FALLBACK_CONVERTER_URL = 'https://ytmp3.gl/';
 export const SIDECAR_STORAGE_KEY = 'studymedia_sidecar_v1';
+export const QUALITY_STORAGE_KEY = 'studymedia_video_quality_v1';
+export const VIDEO_QUALITY_OPTIONS = [
+  { id: 'max', label: 'Max HD' },
+  { id: '1080p', label: '1080p' },
+  { id: '720p', label: '720p' },
+];
+
+export function normalizeVideoQuality(q) {
+  const val = String(q || '').toLowerCase().trim();
+  return val === '1080p' || val === '720p' || val === 'max' ? val : 'max';
+}
+
+export function loadPreferredQuality() {
+  try {
+    return normalizeVideoQuality(localStorage.getItem(QUALITY_STORAGE_KEY) || 'max');
+  } catch {
+    return 'max';
+  }
+}
+
+export function savePreferredQuality(quality) {
+  try {
+    localStorage.setItem(QUALITY_STORAGE_KEY, normalizeVideoQuality(quality));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function normalizeBaseUrl(url) {
   if (!url || typeof url !== 'string') return '';
@@ -181,12 +208,14 @@ export async function extractViaSidecar({
   apiKey,
   url,
   format = 'mp4',
+  quality = 'max',
   signal,
   onProgress,
 }) {
   const stored = loadSidecarConfig();
   const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
   const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  const resolvedQuality = normalizeVideoQuality(quality);
 
   if (!cleanUrl || !resolvedKey) {
     throw new Error('Home Sidecar URL and API key must be configured in Settings.');
@@ -207,7 +236,7 @@ export async function extractViaSidecar({
   const startRes = await fetch(`${cleanUrl}/extract/start`, {
     method: 'POST',
     headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ url, format }),
+    body: JSON.stringify({ url, format, quality: resolvedQuality }),
     signal,
   });
 
@@ -238,6 +267,7 @@ export async function extractViaSidecar({
   // Step 2: Poll job status every 1000ms until 'ready' or 'error'
   let transientFailures = 0;
   let readyFileSize = 0;
+  let hasReadySubtitles = false;
 
   while (true) {
     try {
@@ -327,7 +357,28 @@ export async function extractViaSidecar({
 
     if (status.state === 'ready') {
       readyFileSize = status.fileSize || 0;
+      hasReadySubtitles = Array.isArray(status.subtitles) && status.subtitles.length > 0;
       break;
+    }
+  }
+
+  // Step 2b: Fetch extracted WebVTT caption tracks before /extract/download cleans up the job
+  let subtitles = [];
+  if (hasReadySubtitles && format !== 'mp3') {
+    try {
+      const subRes = await fetch(`${cleanUrl}/extract/subtitles/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        headers: buildAuthHeaders(resolvedKey),
+        signal,
+      });
+      if (subRes.ok) {
+        const subData = await subRes.json().catch(() => ({}));
+        if (Array.isArray(subData?.subtitles)) {
+          subtitles = subData.subtitles;
+        }
+      }
+    } catch {
+      // Never block video download if subtitle fetch fails
     }
   }
 
@@ -399,5 +450,6 @@ export async function extractViaSidecar({
     mimeType,
     sizeBytes: blob.size,
     fileName: `studymedia-${Date.now()}.${ext}`,
+    subtitles,
   };
 }

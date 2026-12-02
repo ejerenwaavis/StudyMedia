@@ -20,6 +20,7 @@ import { getStorageEstimate } from '../storage/mediaDB';
 import {
   checkSidecarHealth,
   DEFAULT_FALLBACK_CONVERTER_URL,
+  VIDEO_QUALITY_OPTIONS,
 } from '../utils/sidecarClient';
 
 const STORAGE_CAP_OPTIONS = [
@@ -44,6 +45,7 @@ export default function SettingsModal({
   currentUser = null,
   sidecarUrl = '',
   sidecarApiKey = '',
+  videoQuality = 'max',
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
   onSave,
   onClearOfflineMedia,
@@ -58,6 +60,7 @@ export default function SettingsModal({
   const [wsId, setWsId] = useState(workspaceId);
   const [scUrl, setScUrl] = useState(sidecarUrl);
   const [scKey, setScKey] = useState(sidecarApiKey);
+  const [preferredQuality, setPreferredQuality] = useState(videoQuality || 'max');
   const [showKey, setShowKey] = useState(false);
   const [converterUrl, setConverterUrl] = useState(
     fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL
@@ -83,6 +86,7 @@ export default function SettingsModal({
     setWsId(workspaceId);
     setScUrl(sidecarUrl);
     setScKey(sidecarApiKey);
+    setPreferredQuality(videoQuality || 'max');
     setShowKey(false);
     setConverterUrl(fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL);
     setSidecarPing(null);
@@ -98,6 +102,7 @@ export default function SettingsModal({
     workspaceId,
     sidecarUrl,
     sidecarApiKey,
+    videoQuality,
     fallbackConverterUrl,
     refreshStorage,
   ]);
@@ -117,6 +122,7 @@ export default function SettingsModal({
       workspaceId: wsId.trim() || 'default',
       sidecarUrl: scUrl.trim(),
       sidecarApiKey: scKey.trim(),
+      videoQuality: preferredQuality,
       fallbackConverterUrl: converterUrl.trim() || DEFAULT_FALLBACK_CONVERTER_URL,
     });
     onClose();
@@ -453,6 +459,31 @@ export default function SettingsModal({
                 <p className="text-[11px] text-red-400">{sidecarPing.message}</p>
               )}
 
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-400">
+                  Preferred MP4 Video Quality (Home Sidecar)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-zinc-800 bg-obsidian-900 p-1">
+                  {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPreferredQuality(opt.id)}
+                      className={`rounded-md py-1.5 text-xs font-bold transition ${
+                        preferredQuality === opt.id
+                          ? 'bg-amber-500 text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-1 text-[10px] text-zinc-500">
+                  Max HD merges best video + audio via ffmpeg for crisp chart/slide zooming and extracts multi-language CC captions.
+                </p>
+              </div>
+
               <div className="border-t border-zinc-800/80 pt-2.5">
                 <label className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
                   <ExternalLink className="h-3 w-3 text-amber-400" />
@@ -513,7 +544,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v3.4 • Dec 2
+              StudyMedia v3.5 • Dec 2
             </span>
             <div className="flex items-center gap-2">
               <button
