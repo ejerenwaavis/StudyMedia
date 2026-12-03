@@ -12,6 +12,31 @@ export const VIDEO_QUALITY_OPTIONS = [
   { id: '720p', label: '720p' },
 ];
 
+export const DUB_LANGUAGES = [
+  { code: 'es', label: 'Spanish' },
+  { code: 'en', label: 'English' },
+  { code: 'fr', label: 'French' },
+  { code: 'pt', label: 'Portuguese' },
+];
+
+export const DUB_VOICES_BY_LANG = {
+  es: [
+    { id: 'ef_dora', label: 'Dora (Female)' },
+    { id: 'em_alex', label: 'Alex (Male)' },
+  ],
+  en: [
+    { id: 'af_heart', label: 'Heart (US Female)' },
+    { id: 'am_michael', label: 'Michael (US Male)' },
+    { id: 'bf_emma', label: 'Emma (UK Female)' },
+    { id: 'bm_george', label: 'George (UK Male)' },
+  ],
+  fr: [{ id: 'ff_siwis', label: 'Siwis (Female)' }],
+  pt: [
+    { id: 'pf_dora', label: 'Dora (Female)' },
+    { id: 'pm_alex', label: 'Alex (Male)' },
+  ],
+};
+
 export function normalizeVideoQuality(q) {
   const val = String(q || '').toLowerCase().trim();
   return val === '1080p' || val === '720p' || val === 'max' ? val : 'max';
@@ -451,5 +476,170 @@ export async function extractViaSidecar({
     sizeBytes: blob.size,
     fileName: `studymedia-${Date.now()}.${ext}`,
     subtitles,
+  };
+}
+
+/**
+ * Generate a timeline-aligned 128kbps MP3 AI dub via Kokoro-82M on the Home Sidecar:
+ * 1) POST /dub/start -> { jobId } (HTTP 202)
+ * 2) Poll GET /dub/status/:jobId every 1000ms for live synthesis progress
+ * 3) Stream GET /dub/download/:jobId into an audio/mpeg Blob
+ */
+export async function generateDubViaSidecar({
+  baseUrl,
+  apiKey,
+  vtt,
+  sourceLang = 'en',
+  targetLang = 'es',
+  voice = '',
+  totalDurationSec = 0,
+  signal,
+  onProgress,
+}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+
+  if (!cleanUrl || !resolvedKey) {
+    throw new Error('Home Sidecar URL and API key must be configured in Settings.');
+  }
+  if (!vtt || !vtt.trim()) {
+    throw new Error('Captions (WebVTT) are required to generate an AI dub.');
+  }
+
+  onProgress?.({ state: 'queued', phase: 'Starting AI dubbing...', percent: 0 });
+
+  const startRes = await fetch(`${cleanUrl}/dub/start`, {
+    method: 'POST',
+    headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      vtt,
+      sourceLang,
+      targetLang,
+      voice,
+      totalDurationSec: Number(totalDurationSec) || 0,
+    }),
+    signal,
+  });
+
+  if (startRes.status === 401 || startRes.status === 403) {
+    throw new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+  }
+  if (!startRes.ok) {
+    throw new Error(
+      await readErrorMessage(startRes, `Failed to start AI dubbing (HTTP ${startRes.status})`)
+    );
+  }
+
+  const startData = await startRes.json().catch(() => ({}));
+  const jobId = startData?.jobId;
+  if (!jobId) {
+    throw new Error('Sidecar did not return a dub jobId. Restart your local sidecar.');
+  }
+
+  const cancelDubBestEffort = () => {
+    fetch(`${cleanUrl}/dub/cancel/${encodeURIComponent(jobId)}`, {
+      method: 'POST',
+      headers: buildAuthHeaders(resolvedKey),
+      keepalive: true,
+    }).catch(() => {});
+  };
+
+  let transientFailures = 0;
+
+  while (true) {
+    try {
+      await sleepWithAbort(1000, signal);
+    } catch (err) {
+      cancelDubBestEffort();
+      throw err;
+    }
+
+    let statusRes;
+    try {
+      const pollController = new AbortController();
+      const pollTimeout = setTimeout(() => pollController.abort(), 10_000);
+      const onParentAbort = () => pollController.abort();
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+      try {
+        statusRes = await fetch(`${cleanUrl}/dub/status/${encodeURIComponent(jobId)}`, {
+          method: 'GET',
+          headers: buildAuthHeaders(resolvedKey),
+          signal: pollController.signal,
+        });
+      } finally {
+        clearTimeout(pollTimeout);
+        signal?.removeEventListener('abort', onParentAbort);
+      }
+    } catch {
+      if (signal?.aborted) {
+        cancelDubBestEffort();
+        const abortErr = new Error('AI dubbing cancelled');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      transientFailures += 1;
+      if (transientFailures >= 4) {
+        throw new Error('Lost connection to Home Sidecar while generating AI dub.');
+      }
+      continue;
+    }
+
+    if (statusRes.status === 401 || statusRes.status === 403) {
+      throw new Error('Sidecar rejected API key (401 Unauthorized).');
+    }
+    if (statusRes.status === 404) {
+      throw new Error('Dubbing job expired on Home Sidecar. Please retry.');
+    }
+    if (!statusRes.ok) {
+      transientFailures += 1;
+      if (transientFailures >= 4) {
+        throw new Error(
+          await readErrorMessage(statusRes, `Sidecar dub status error (HTTP ${statusRes.status})`)
+        );
+      }
+      continue;
+    }
+
+    transientFailures = 0;
+    const status = await statusRes.json().catch(() => ({}));
+
+    if (status.state === 'error') {
+      throw new Error(status.error || 'AI dubbing failed on Home Sidecar.');
+    }
+    if (status.state === 'cancelled') {
+      const abortErr = new Error('AI dubbing cancelled');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    onProgress?.({
+      state: status.state || 'running',
+      phase: status.phase || 'Synthesizing...',
+      percent: typeof status.percent === 'number' ? Math.round(status.percent) : 0,
+    });
+
+    if (status.state === 'ready') break;
+  }
+
+  onProgress?.({ state: 'downloading', phase: 'Downloading dubbed MP3...', percent: 96 });
+
+  const dlRes = await fetch(`${cleanUrl}/dub/download/${encodeURIComponent(jobId)}`, {
+    method: 'GET',
+    headers: buildAuthHeaders(resolvedKey),
+    signal,
+  });
+
+  if (!dlRes.ok) {
+    throw new Error(
+      await readErrorMessage(dlRes, `Failed to download dubbed MP3 (HTTP ${dlRes.status})`)
+    );
+  }
+
+  const blob = await dlRes.blob();
+  return {
+    blob: new Blob([blob], { type: 'audio/mpeg' }),
+    mimeType: 'audio/mpeg',
+    sizeBytes: blob.size,
   };
 }

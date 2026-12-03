@@ -1,19 +1,52 @@
 import { MediaAdapter } from './MediaAdapter';
-import { getMediaFile } from '../storage/mediaDB';
+import { getMediaFile, getMediaDub, listMediaDubs, saveMediaDub } from '../storage/mediaDB';
 import { isAudioItem } from '../utils/sourceDetector';
-import { getR2StreamUrl } from '../utils/r2Client';
+import { getR2StreamUrl, downloadR2DubBlob } from '../utils/r2Client';
+
+const ORIGINAL_TRACK = {
+  id: 'original',
+  lang: 'original',
+  label: 'Original Audio',
+  isOriginal: true,
+};
 
 export class HTML5Adapter extends MediaAdapter {
   constructor(container, callbacks) {
     super(container, callbacks);
     this.mediaEl = null;
+    this.dubAudioEl = null;
     this.objectUrl = null;
+    this.dubObjectUrl = null;
     this.trackBlobUrls = [];
     this.subtitleTracks = [];
     this.activeSubtitleLang = null;
+    this.audioTracks = [ORIGINAL_TRACK];
+    this.activeAudioTrack = 'original';
+    this.currentMediaId = null;
+    this.currentSource = null;
     this.pendingRate = 1;
     this.initialSeekDone = false;
     this._listeners = [];
+  }
+
+  _clearDubAudio() {
+    if (this.dubAudioEl) {
+      try {
+        this.dubAudioEl.pause();
+        this.dubAudioEl.removeAttribute('src');
+        this.dubAudioEl.load();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.dubObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.dubObjectUrl);
+      } catch {
+        // ignore
+      }
+      this.dubObjectUrl = null;
+    }
   }
 
   _revokeObjectUrl() {
@@ -25,6 +58,7 @@ export class HTML5Adapter extends MediaAdapter {
       }
       this.objectUrl = null;
     }
+    this._clearDubAudio();
     this._revokeTrackUrls();
   }
 
@@ -82,6 +116,210 @@ export class HTML5Adapter extends MediaAdapter {
     this._applyTextTrackModes(this.activeSubtitleLang);
   }
 
+  async refreshAudioTracks(sourceDubs = null) {
+    const mediaId = this.currentMediaId;
+    const remoteDubs = Array.isArray(sourceDubs)
+      ? sourceDubs
+      : Array.isArray(this.currentSource?.dubs)
+      ? this.currentSource.dubs
+      : [];
+
+    let localDubs = [];
+    if (mediaId) {
+      try {
+        localDubs = await listMediaDubs(mediaId);
+      } catch {
+        localDubs = [];
+      }
+    }
+
+    const byId = new Map();
+    for (const d of remoteDubs) {
+      if (!d || (!d.id && !d.lang)) continue;
+      const id = String(d.id || `dub:${d.lang}`);
+      byId.set(id, {
+        id,
+        lang: d.lang,
+        label: d.label || d.lang,
+        voice: d.voice || '',
+        r2Key: d.r2Key || null,
+        sizeBytes: d.sizeBytes || 0,
+        createdAt: d.createdAt || null,
+        isLocalCached: false,
+        isCloudReady: Boolean(d.r2Key),
+      });
+    }
+
+    for (const ld of localDubs) {
+      const prev = byId.get(ld.id) || Array.from(byId.values()).find((x) => x.lang === ld.lang);
+      const id = prev?.id || ld.id;
+      byId.set(id, {
+        ...(prev || {}),
+        id,
+        lang: ld.lang,
+        label: ld.label || prev?.label || ld.lang,
+        voice: ld.voice || prev?.voice || '',
+        r2Key: prev?.r2Key || ld.r2Key || null,
+        sizeBytes: ld.sizeBytes || prev?.sizeBytes || 0,
+        createdAt: ld.createdAt || prev?.createdAt || null,
+        isLocalCached: true,
+        isCloudReady: Boolean(prev?.r2Key || ld.r2Key),
+      });
+    }
+
+    this.audioTracks = [ORIGINAL_TRACK, ...Array.from(byId.values())];
+    if (this.activeAudioTrack !== 'original' && !byId.has(this.activeAudioTrack)) {
+      this.activeAudioTrack = 'original';
+      this._clearDubAudio();
+      if (this.mediaEl) this.mediaEl.muted = false;
+    }
+
+    this.callbacks.onAudioTracksChange?.(this.audioTracks, this.activeAudioTrack);
+    return this.audioTracks;
+  }
+
+  getAudioTracks() {
+    return this.audioTracks || [ORIGINAL_TRACK];
+  }
+
+  getActiveAudioTrack() {
+    return this.activeAudioTrack || 'original';
+  }
+
+  async setAudioTrack(trackId) {
+    if (!this.mediaEl || this.destroyed) return;
+
+    if (!trackId || trackId === 'original') {
+      this._clearDubAudio();
+      this.activeAudioTrack = 'original';
+      this.mediaEl.muted = false;
+      this.callbacks.onAudioTracksChange?.(this.audioTracks, 'original');
+      return;
+    }
+
+    const track =
+      this.audioTracks.find((t) => t.id === trackId) ||
+      this.audioTracks.find((t) => t.lang === trackId);
+    if (!track) {
+      throw new Error('Selected dubbed audio track was not found.');
+    }
+
+    // 1. Try local IndexedDB cache first (instant offline!)
+    let dubBlob = null;
+    let dubUrl = null;
+    if (this.currentMediaId) {
+      const cached = await getMediaDub(this.currentMediaId, track.id).catch(() => null);
+      if (cached?.blob) {
+        dubBlob = cached.blob;
+      }
+    }
+
+    // 2. If not cached locally, fetch from Cloudflare R2 via Presigned GET URL and cache into IndexedDB
+    if (!dubBlob && track.r2Key) {
+      try {
+        dubBlob = await downloadR2DubBlob({ r2Key: track.r2Key });
+        if (this.currentMediaId && dubBlob) {
+          await saveMediaDub(this.currentMediaId, {
+            id: track.id,
+            lang: track.lang,
+            label: track.label,
+            voice: track.voice,
+            r2Key: track.r2Key,
+            blob: dubBlob,
+            sizeBytes: dubBlob.size,
+            createdAt: track.createdAt,
+          }).catch(() => {});
+          track.isLocalCached = true;
+        }
+      } catch {
+        // Fallback: stream directly from R2 presigned URL without caching
+        dubUrl = await getR2StreamUrl(track.r2Key);
+      }
+    }
+
+    if (this.destroyed || !this.mediaEl) return;
+
+    if (!dubBlob && !dubUrl) {
+      throw new Error('Dubbed audio file is unavailable offline and has no Cloud Vault copy.');
+    }
+
+    this._clearDubAudio();
+
+    if (!this.dubAudioEl) {
+      this.dubAudioEl = document.createElement('audio');
+      this.dubAudioEl.preload = 'auto';
+      this.dubAudioEl.className = 'hidden';
+      this.container?.appendChild(this.dubAudioEl);
+    }
+
+    if (dubBlob) {
+      this.dubObjectUrl = URL.createObjectURL(dubBlob);
+      this.dubAudioEl.src = this.dubObjectUrl;
+    } else {
+      this.dubAudioEl.src = dubUrl;
+    }
+
+    this.dubAudioEl.playbackRate = this.mediaEl.playbackRate || this.pendingRate || 1;
+    this.dubAudioEl.volume = this.mediaEl.volume ?? 1;
+    this.activeAudioTrack = track.id;
+    this.mediaEl.muted = true;
+
+    const targetTime = this.getCurrentTime();
+    const syncAndStart = () => {
+      if (!this.dubAudioEl || !this.mediaEl || this.activeAudioTrack !== track.id) return;
+      try {
+        this.dubAudioEl.currentTime = this.mediaEl.currentTime || targetTime;
+        this.dubAudioEl.playbackRate = this.mediaEl.playbackRate || 1;
+        this.dubAudioEl.volume = this.mediaEl.volume ?? 1;
+      } catch {
+        // ignore seek before ready
+      }
+      if (!this.mediaEl.paused) {
+        this.dubAudioEl.play().catch(() => {});
+      }
+    };
+
+    this.dubAudioEl.addEventListener('loadedmetadata', syncAndStart, { once: true });
+    this.dubAudioEl.load();
+    syncAndStart();
+
+    this.callbacks.onAudioTracksChange?.(this.audioTracks, this.activeAudioTrack);
+  }
+
+  _syncDubPlayback(forceResync = false) {
+    if (!this.dubAudioEl || !this.mediaEl || this.activeAudioTrack === 'original') return;
+    const videoTime = this.mediaEl.currentTime || 0;
+    const audioTime = this.dubAudioEl.currentTime || 0;
+
+    if (forceResync || Math.abs(audioTime - videoTime) > 0.25) {
+      try {
+        this.dubAudioEl.currentTime = videoTime;
+      } catch {
+        // ignore if metadata not yet loaded
+      }
+    }
+
+    if (this.dubAudioEl.playbackRate !== this.mediaEl.playbackRate) {
+      try {
+        this.dubAudioEl.playbackRate = this.mediaEl.playbackRate || 1;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.dubAudioEl.volume !== this.mediaEl.volume) {
+      try {
+        this.dubAudioEl.volume = this.mediaEl.volume ?? 1;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!this.mediaEl.paused && this.dubAudioEl.paused && this.dubAudioEl.readyState >= 2) {
+      this.dubAudioEl.play().catch(() => {});
+    }
+  }
+
   _bind(el, event, handler) {
     el.addEventListener(event, handler);
     this._listeners.push([el, event, handler]);
@@ -90,6 +328,10 @@ export class HTML5Adapter extends MediaAdapter {
   async load(source, startTime = 0, playbackRate = 1) {
     this.pendingRate = playbackRate || 1;
     this.initialSeekDone = false;
+    this.activeAudioTrack = 'original';
+    this.audioTracks = [ORIGINAL_TRACK];
+    this.currentSource = source;
+    this.currentMediaId = source?.localBlobId || source?.id || null;
     this._revokeObjectUrl();
 
     if (!this.container || this.destroyed) return;
@@ -242,6 +484,7 @@ export class HTML5Adapter extends MediaAdapter {
     // Start with all tracks disabled until player preference is applied
     this._applyTextTrackModes(null);
     this.callbacks.onSubtitlesChange?.(this.subtitleTracks);
+    this.refreshAudioTracks(source?.dubs);
 
     this._bind(mediaEl, 'loadedmetadata', () => {
       if (this.destroyed) return;
@@ -270,22 +513,65 @@ export class HTML5Adapter extends MediaAdapter {
     });
 
     this._bind(mediaEl, 'play', () => {
-      if (!this.destroyed) this.callbacks.onStateChange('playing');
+      if (!this.destroyed) {
+        this._syncDubPlayback(true);
+        this.callbacks.onStateChange('playing');
+      }
     });
 
     this._bind(mediaEl, 'playing', () => {
-      if (!this.destroyed) this.callbacks.onStateChange('playing');
+      if (!this.destroyed) {
+        this._syncDubPlayback(false);
+        this.callbacks.onStateChange('playing');
+      }
     });
 
     this._bind(mediaEl, 'pause', () => {
+      this.dubAudioEl?.pause();
       if (!this.destroyed && !mediaEl.ended) this.callbacks.onStateChange('paused');
     });
 
     this._bind(mediaEl, 'waiting', () => {
+      this.dubAudioEl?.pause();
       if (!this.destroyed) this.callbacks.onStateChange('buffering');
     });
 
+    this._bind(mediaEl, 'seeking', () => {
+      if (this.dubAudioEl && this.activeAudioTrack !== 'original') {
+        try {
+          this.dubAudioEl.currentTime = mediaEl.currentTime || 0;
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    this._bind(mediaEl, 'seeked', () => {
+      this._syncDubPlayback(true);
+    });
+
+    this._bind(mediaEl, 'ratechange', () => {
+      if (this.dubAudioEl) {
+        try {
+          this.dubAudioEl.playbackRate = mediaEl.playbackRate || 1;
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    this._bind(mediaEl, 'volumechange', () => {
+      if (this.dubAudioEl) {
+        try {
+          this.dubAudioEl.volume = mediaEl.volume ?? 1;
+        } catch {
+          // ignore
+        }
+      }
+    });
+
     this._bind(mediaEl, 'ended', () => {
+      this.dubAudioEl?.pause();
       if (!this.destroyed) {
         this.callbacks.onStateChange('ended');
         this.callbacks.onTimeUpdate(this.getCurrentTime(), this.getDuration());
@@ -294,6 +580,7 @@ export class HTML5Adapter extends MediaAdapter {
 
     this._bind(mediaEl, 'timeupdate', () => {
       if (!this.destroyed) {
+        this._syncDubPlayback(false);
         this.callbacks.onTimeUpdate(this.getCurrentTime(), this.getDuration());
       }
     });
@@ -388,6 +675,8 @@ export class HTML5Adapter extends MediaAdapter {
       this.mediaEl = null;
     }
 
+    this._clearDubAudio();
+    this.dubAudioEl = null;
     this._revokeObjectUrl();
 
     if (this.container) {

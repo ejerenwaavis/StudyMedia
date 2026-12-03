@@ -35,6 +35,7 @@ import CarControlDeck from './components/CarControlDeck';
 import SettingsModal from './components/SettingsModal';
 import SpeedPopover from './components/SpeedPopover';
 import CaptionPopover from './components/CaptionPopover';
+import AudioTrackPopover from './components/AudioTrackPopover';
 import AuthGate from './components/AuthGate';
 import { useMediaSession } from './hooks/useMediaSession';
 import { useWakeLock } from './hooks/useWakeLock';
@@ -50,6 +51,7 @@ import {
   uploadLocalItemToR2,
   downloadR2ItemOffline,
   deleteR2CloudObject,
+  uploadDubBlobToR2,
 } from './utils/r2Client';
 import {
   detectSourceFromUrl,
@@ -61,6 +63,8 @@ import {
 } from './utils/sourceDetector';
 import {
   saveMediaFile,
+  getMediaFile,
+  saveMediaDub,
   deleteMediaFile,
   clearAllMediaFiles,
   extractMediaInfo,
@@ -68,6 +72,7 @@ import {
 } from './storage/mediaDB';
 import {
   extractViaSidecar,
+  generateDubViaSidecar,
   loadSidecarConfig,
   saveSidecarConfig,
   loadPreferredQuality,
@@ -215,6 +220,26 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
     }
   }
 
+  const mergeDubLists = (listA, listB) => {
+    const byId = new Map();
+    for (const src of [listA, listB]) {
+      if (!Array.isArray(src)) continue;
+      for (const d of src) {
+        if (!d || (!d.id && !d.lang)) continue;
+        const id = String(d.id || `dub:${d.lang}`);
+        const prev = byId.get(id);
+        byId.set(id, {
+          ...(prev || {}),
+          ...d,
+          id,
+          r2Key: d.r2Key || prev?.r2Key || null,
+          sizeBytes: d.sizeBytes || prev?.sizeBytes || 0,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  };
+
   const mergeItemWithLocal = (item) => {
     const localCopy = localItemById.get(item.id);
     if (!localCopy) return item;
@@ -235,6 +260,7 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
       publishedAt: item.publishedAt || localCopy.publishedAt || null,
       addedAt: Number(item.addedAt) || Number(localCopy.addedAt) || Date.now(),
       completedAt: item.completedAt || localCopy.completedAt || null,
+      dubs: mergeDubLists(localCopy.dubs, item.dubs),
     };
   };
 
@@ -433,6 +459,13 @@ export default function App() {
   );
   const [activeSubtitleTracks, setActiveSubtitleTracks] = useState([]);
   const [activeCaptionLang, setActiveCaptionLang] = useState(null);
+  const [activeAudioTracks, setActiveAudioTracks] = useState([
+    { id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true },
+  ]);
+  const [activeAudioTrackId, setActiveAudioTrackId] = useState('original');
+  const [switchingAudioTrackId, setSwitchingAudioTrackId] = useState(null);
+  const [dubProgress, setDubProgress] = useState(null); // null | { itemId, phase, percent }
+  const [dubError, setDubError] = useState(null); // null | { itemId, message }
   const [fallbackConverterUrl, setFallbackConverterUrl] = useState(
     initialSidecar.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL
   );
@@ -2331,6 +2364,200 @@ export default function App() {
     setActiveCaptionLang(resolvedLang || null);
   }, []);
 
+  const handleAudioTracksChange = useCallback((tracks, activeId) => {
+    setActiveAudioTracks(
+      Array.isArray(tracks) && tracks.length > 0
+        ? tracks
+        : [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }]
+    );
+    setActiveAudioTrackId(activeId || 'original');
+  }, []);
+
+  const handleSelectAudioTrack = useCallback(
+    async (trackId) => {
+      if (!playerRef.current?.setAudioTrack) return;
+      setSwitchingAudioTrackId(trackId);
+      setDubError((prev) => (prev?.itemId === activeItem?.id ? null : prev));
+      try {
+        await playerRef.current.setAudioTrack(trackId);
+        if (trackId === 'original') {
+          showNotice('Switched to Original Audio', 'info');
+        } else {
+          const picked = activeAudioTracks.find((t) => t.id === trackId);
+          showNotice(`Switched audio to ${picked?.label || trackId} (AI Dub)`, 'success');
+        }
+      } catch (err) {
+        const msg = err?.message || 'Could not switch audio track.';
+        if (activeItem?.id) setDubError({ itemId: activeItem.id, message: msg });
+        showNotice(msg, 'error');
+      } finally {
+        setSwitchingAudioTrackId(null);
+      }
+    },
+    [activeAudioTracks, activeItem?.id, showNotice]
+  );
+
+  const handleGenerateDub = useCallback(
+    async ({ targetLang, targetLabel, voice }) => {
+      if (!activeItem) return;
+      const itemId = activeItem.id;
+      const mediaId = activeItem.localBlobId || activeItem.id;
+
+      if (!sidecarConfigured) {
+        showNotice('Configure your Home Sidecar in Settings to generate AI dubs.', 'error');
+        return;
+      }
+
+      setDubError((prev) => (prev?.itemId === itemId ? null : prev));
+      setDubProgress({ itemId, phase: 'Loading captions...', percent: 2 });
+
+      try {
+        const record = await getMediaFile(mediaId);
+        const storedSubs = Array.isArray(record?.subtitles) ? record.subtitles : [];
+        if (storedSubs.length === 0) {
+          throw new Error(
+            'No offline WebVTT captions found for this lecture. Re-fetch via Home Sidecar (MP4) first.'
+          );
+        }
+
+        const tgtBase = String(targetLang || 'es').toLowerCase().split('-')[0];
+        // Prefer native target-language VTT if extracted in Phase 2 (skips Ollama translation!)
+        const matchingTargetSub = storedSubs.find((s) => {
+          const b = String(s.lang || '').toLowerCase().split('-')[0];
+          return b === tgtBase;
+        });
+        const englishSub = storedSubs.find((s) =>
+          String(s.lang || '').toLowerCase().startsWith('en')
+        );
+        const chosenSub = matchingTargetSub || englishSub || storedSubs[0];
+        const sourceLang = matchingTargetSub ? tgtBase : chosenSub.lang || 'en';
+
+        const totalDurationSec =
+          Number(duration) || Number(activeItem.duration) || Number(record?.duration) || 0;
+
+        const { blob, sizeBytes } = await generateDubViaSidecar({
+          baseUrl: sidecarUrl,
+          apiKey: sidecarApiKey,
+          vtt: chosenSub.vtt,
+          sourceLang,
+          targetLang: tgtBase,
+          voice,
+          totalDurationSec,
+          onProgress: (prog) => {
+            setDubProgress({
+              itemId,
+              phase: prog?.phase || 'Synthesizing...',
+              percent: prog?.percent ?? 0,
+            });
+          },
+        });
+
+        const dubId = `dub:${tgtBase}:${voice || 'default'}`;
+        const createdAt = new Date().toISOString();
+        const label = targetLabel || tgtBase.toUpperCase();
+
+        // 1. Cache immediately in local IndexedDB for instant offline playback
+        await saveMediaDub(mediaId, {
+          id: dubId,
+          lang: tgtBase,
+          label,
+          voice,
+          r2Key: null,
+          blob,
+          sizeBytes,
+          createdAt,
+        });
+
+        // 2. Automatic Cloudflare R2 Cloud Backup (when online, authenticated & R2 configured)
+        let r2Key = null;
+        if (isOnline && auth?.token && r2Configured) {
+          setDubProgress({ itemId, phase: 'Uploading to Cloud Vault...', percent: 97 });
+          try {
+            const uploaded = await uploadDubBlobToR2({
+              blob,
+              lang: tgtBase,
+              fileName: `${itemId}-${tgtBase}.mp3`,
+              onProgress: ({ pct }) => {
+                setDubProgress({
+                  itemId,
+                  phase: `Uploading to Cloud Vault (${pct}%)...`,
+                  percent: Math.min(99, 95 + Math.round((pct || 0) * 0.04)),
+                });
+              },
+            });
+            r2Key = uploaded.r2Key;
+            await saveMediaDub(mediaId, {
+              id: dubId,
+              lang: tgtBase,
+              label,
+              voice,
+              r2Key,
+              blob,
+              sizeBytes,
+              createdAt,
+            });
+          } catch (uploadErr) {
+            // Keep local offline dub working even if cloud backup fails
+            showNotice(
+              `Saved ${label} dub offline (Cloud Vault backup skipped: ${uploadErr.message})`,
+              'info'
+            );
+          }
+        }
+
+        // 3. Register dub metadata on the item (automatically synced to MongoDB playlists)
+        const dubMeta = {
+          id: dubId,
+          lang: tgtBase,
+          label,
+          voice,
+          r2Key,
+          sizeBytes,
+          createdAt,
+        };
+        const prevDubs = Array.isArray(activeItem.dubs) ? activeItem.dubs : [];
+        const nextDubs = [...prevDubs.filter((d) => d.id !== dubId), dubMeta];
+
+        updateItemAcrossAll(itemId, (item) => ({
+          ...item,
+          dubs: [
+            ...(Array.isArray(item.dubs) ? item.dubs.filter((d) => d.id !== dubId) : []),
+            dubMeta,
+          ],
+        }));
+
+        // 4. Refresh adapter audio tracks & auto-switch immediately to the new dub
+        await playerRef.current?.refreshAudioTracks?.(nextDubs);
+        await playerRef.current?.setAudioTrack?.(dubId);
+
+        showNotice(
+          r2Key
+            ? `${label} AI Dub ready (Offline + Cloud Vault synced)!`
+            : `${label} AI Dub ready for offline playback!`,
+          'success'
+        );
+      } catch (err) {
+        const msg = err?.message || 'AI dubbing failed.';
+        setDubError({ itemId, message: msg });
+        showNotice(msg, 'error');
+      } finally {
+        setDubProgress(null);
+      }
+    },
+    [
+      activeItem,
+      duration,
+      sidecarConfigured,
+      sidecarUrl,
+      sidecarApiKey,
+      isOnline,
+      auth?.token,
+      r2Configured,
+      updateItemAcrossAll,
+      showNotice,
+    ]
+  );
+
   const handleCycleInterval = () => {
     const idx = INTERVAL_PRESETS.indexOf(seekInterval);
     const next = INTERVAL_PRESETS[(idx + 1) % INTERVAL_PRESETS.length];
@@ -2750,6 +2977,9 @@ export default function App() {
                   extractingItemId={extractingItemId}
                   extractProgress={extractProgress}
                   extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
+                  dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
+                  dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                  switchingAudioTrackId={switchingAudioTrackId}
                   hasPrevTrack={hasPrevTrack}
                   hasNextTrack={hasNextTrack}
                   onStateChange={handlePlayerStateChange}
@@ -2760,6 +2990,9 @@ export default function App() {
                   onChangeVideoQuality={handleChangeVideoQuality}
                   onChangeCaptionPref={handleChangeCaptionPref}
                   onSubtitlesChange={handleSubtitlesChange}
+                  onAudioTracksChange={handleAudioTracksChange}
+                  onSelectAudioTrack={handleSelectAudioTrack}
+                  onGenerateDub={handleGenerateDub}
                   onTimeUpdate={(cur, dur) => {
                     setCurrentTime(cur);
                     if (dur > 0) setDuration(dur);
@@ -2805,6 +3038,9 @@ export default function App() {
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
+                    dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
+                    dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                    switchingAudioTrackId={switchingAudioTrackId}
                     hasPrevTrack={hasPrevTrack}
                     hasNextTrack={hasNextTrack}
                     onStateChange={handlePlayerStateChange}
@@ -2815,6 +3051,9 @@ export default function App() {
                     onChangeVideoQuality={handleChangeVideoQuality}
                     onChangeCaptionPref={handleChangeCaptionPref}
                     onSubtitlesChange={handleSubtitlesChange}
+                    onAudioTracksChange={handleAudioTracksChange}
+                    onSelectAudioTrack={handleSelectAudioTrack}
+                    onGenerateDub={handleGenerateDub}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);
@@ -2947,6 +3186,30 @@ export default function App() {
                       }}
                     />
 
+                    <AudioTrackPopover
+                      tracks={activeAudioTracks}
+                      activeTrackId={activeAudioTrackId}
+                      hasCaptions={activeSubtitleTracks.length > 0}
+                      supportsDualAudio={Boolean(
+                        activeItem &&
+                          ((activeItem.isOfflineReady && activeItem.localBlobId) ||
+                            activeItem.sourceType === 'local' ||
+                            activeItem.sourceType === 'direct' ||
+                            activeItem.sourceType === 'r2' ||
+                            activeItem.r2Key)
+                      )}
+                      sidecarConfigured={sidecarConfigured}
+                      sidecarUrl={sidecarUrl}
+                      sidecarApiKey={sidecarApiKey}
+                      dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
+                      dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                      switchingTrackId={switchingAudioTrackId}
+                      variant="study"
+                      align="right"
+                      onSelectTrack={handleSelectAudioTrack}
+                      onGenerateDub={handleGenerateDub}
+                    />
+
                     <SpeedPopover
                       speed={playbackSpeed}
                       variant="study"
@@ -3026,6 +3289,9 @@ export default function App() {
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
+                    dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
+                    dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                    switchingAudioTrackId={switchingAudioTrackId}
                     hasPrevTrack={hasPrevTrack}
                     hasNextTrack={hasNextTrack}
                     onStateChange={handlePlayerStateChange}
@@ -3036,6 +3302,9 @@ export default function App() {
                     onChangeVideoQuality={handleChangeVideoQuality}
                     onChangeCaptionPref={handleChangeCaptionPref}
                     onSubtitlesChange={handleSubtitlesChange}
+                    onAudioTracksChange={handleAudioTracksChange}
+                    onSelectAudioTrack={handleSelectAudioTrack}
+                    onGenerateDub={handleGenerateDub}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);

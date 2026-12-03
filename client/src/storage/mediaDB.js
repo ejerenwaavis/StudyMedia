@@ -33,9 +33,11 @@ export async function saveMediaFile({
   thumbnailDataUrl = null,
   duration = 0,
   subtitles = [],
+  dubs = null,
   createdAt = new Date().toISOString(),
 }) {
   const db = await getDB();
+  const existing = await db.get(STORE_NAME, id).catch(() => null);
   const cleanSubtitles = Array.isArray(subtitles)
     ? subtitles
         .filter((s) => s && typeof s.vtt === 'string' && s.vtt.trim().length > 0)
@@ -44,21 +46,118 @@ export async function saveMediaFile({
           label: String(s.label || s.lang || 'English').trim(),
           vtt: s.vtt,
         }))
+    : existing?.subtitles || [];
+
+  const resolvedDubs = Array.isArray(dubs)
+    ? dubs
+    : Array.isArray(existing?.dubs)
+    ? existing.dubs
     : [];
 
   const record = {
     id,
-    fileName: fileName || 'local-media',
-    mimeType: mimeType || blob?.type || 'video/mp4',
+    fileName: fileName || existing?.fileName || 'local-media',
+    mimeType: mimeType || blob?.type || existing?.mimeType || 'video/mp4',
     sizeBytes: typeof sizeBytes === 'number' ? sizeBytes : blob?.size || 0,
     blob,
-    thumbnailDataUrl,
-    duration: Number.isFinite(duration) ? duration : 0,
+    thumbnailDataUrl: thumbnailDataUrl ?? existing?.thumbnailDataUrl ?? null,
+    duration: Number.isFinite(duration) ? duration : existing?.duration || 0,
     subtitles: cleanSubtitles,
+    dubs: resolvedDubs,
     createdAt,
   };
   await db.put(STORE_NAME, record);
   return record;
+}
+
+/**
+ * Save or update an AI-dubbed MP3 track inside StudyMediaDB alongside a media record.
+ */
+export async function saveMediaDub(
+  mediaId,
+  { id, lang, label, voice = '', r2Key = null, blob, sizeBytes, createdAt }
+) {
+  if (!mediaId || !blob) throw new Error('mediaId and blob are required to save a dub.');
+  const db = await getDB();
+  const existing = (await db.get(STORE_NAME, mediaId)) || {
+    id: mediaId,
+    fileName: 'remote-media',
+    mimeType: 'video/mp4',
+    sizeBytes: 0,
+    blob: null,
+    thumbnailDataUrl: null,
+    duration: 0,
+    subtitles: [],
+    dubs: [],
+    createdAt: new Date().toISOString(),
+  };
+
+  const dubId = String(id || `dub:${lang}:${voice || 'default'}`).trim();
+  const entry = {
+    id: dubId,
+    lang: String(lang || 'es').trim(),
+    label: String(label || lang || 'Dub').trim(),
+    voice: String(voice || '').trim(),
+    r2Key: r2Key || null,
+    blob,
+    sizeBytes: typeof sizeBytes === 'number' ? sizeBytes : blob.size || 0,
+    createdAt: createdAt || new Date().toISOString(),
+  };
+
+  const prevDubs = Array.isArray(existing.dubs) ? existing.dubs : [];
+  const nextDubs = [...prevDubs.filter((d) => d.id !== dubId), entry];
+
+  await db.put(STORE_NAME, { ...existing, dubs: nextDubs });
+  return entry;
+}
+
+/**
+ * Retrieve a locally stored dub entry (including its Blob) for a media record by dubId or lang.
+ */
+export async function getMediaDub(mediaId, dubIdOrLang) {
+  if (!mediaId || !dubIdOrLang) return null;
+  const db = await getDB();
+  const record = await db.get(STORE_NAME, mediaId);
+  if (!record || !Array.isArray(record.dubs)) return null;
+  return (
+    record.dubs.find((d) => d.id === dubIdOrLang) ||
+    record.dubs.find((d) => d.lang === dubIdOrLang) ||
+    null
+  );
+}
+
+/**
+ * List metadata of locally cached dubs for a media record (without retaining Blob references).
+ */
+export async function listMediaDubs(mediaId) {
+  if (!mediaId) return [];
+  const db = await getDB();
+  const record = await db.get(STORE_NAME, mediaId);
+  if (!record || !Array.isArray(record.dubs)) return [];
+  return record.dubs
+    .filter((d) => d && d.blob)
+    .map(({ id, lang, label, voice, r2Key, sizeBytes, createdAt }) => ({
+      id,
+      lang,
+      label,
+      voice,
+      r2Key: r2Key || null,
+      sizeBytes: sizeBytes || 0,
+      createdAt,
+      isLocalCached: true,
+    }));
+}
+
+/**
+ * Delete a locally stored dub track from a media record in IndexedDB.
+ */
+export async function deleteMediaDub(mediaId, dubId) {
+  if (!mediaId || !dubId) return;
+  const db = await getDB();
+  const record = await db.get(STORE_NAME, mediaId);
+  if (!record || !Array.isArray(record.dubs)) return;
+  const nextDubs = record.dubs.filter((d) => d.id !== dubId);
+  await db.put(STORE_NAME, { ...record, dubs: nextDubs });
 }
 
 /**
@@ -106,8 +205,20 @@ export async function listMediaFilesMetadata() {
   const results = [];
   let cursor = await tx.store.openCursor();
   while (cursor) {
-    const { id, fileName, mimeType, sizeBytes, thumbnailDataUrl, duration, createdAt } = cursor.value;
-    results.push({ id, fileName, mimeType, sizeBytes, thumbnailDataUrl, duration, createdAt });
+    const { id, fileName, mimeType, sizeBytes, thumbnailDataUrl, duration, createdAt, dubs } =
+      cursor.value;
+    const dubsBytes = Array.isArray(dubs)
+      ? dubs.reduce((sum, d) => sum + (Number(d?.sizeBytes) || 0), 0)
+      : 0;
+    results.push({
+      id,
+      fileName,
+      mimeType,
+      sizeBytes: (Number(sizeBytes) || 0) + dubsBytes,
+      thumbnailDataUrl,
+      duration,
+      createdAt,
+    });
     cursor = await cursor.continue();
   }
   await tx.done;

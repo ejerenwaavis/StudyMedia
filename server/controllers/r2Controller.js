@@ -21,7 +21,11 @@ function sanitizeFileName(name) {
 }
 
 function isValidR2Key(key) {
-  return typeof key === 'string' && /^users\/[a-f0-9]{24}\/[a-zA-Z0-9._-]+$/.test(key);
+  return typeof key === 'string' && /^(users|dubs)\/[a-f0-9]{24}\/[a-zA-Z0-9._-]+$/.test(key);
+}
+
+function isOwnedR2Key(key, userId) {
+  return key.startsWith(`users/${userId}/`) || key.startsWith(`dubs/${userId}/`);
 }
 
 exports.getStatus = (req, res) => {
@@ -33,7 +37,7 @@ exports.getUploadUrl = async (req, res) => {
     return res.status(503).json({ error: 'Cloudflare R2 Cloud Vault is not configured on the server.' });
   }
 
-  const { fileName, contentType, sizeBytes } = req.body || {};
+  const { fileName, contentType, sizeBytes, type, lang } = req.body || {};
   const cleanType = String(contentType || 'video/mp4').trim().toLowerCase();
 
   if (
@@ -48,8 +52,15 @@ exports.getUploadUrl = async (req, res) => {
     return res.status(413).json({ error: 'File exceeds the 2 GB Cloud Vault upload limit.' });
   }
 
-  const sanitized = sanitizeFileName(fileName);
-  const r2Key = `users/${req.user.id}/${crypto.randomUUID()}-${sanitized}`;
+  const isDubUpload = type === 'dub' || Boolean(lang && cleanType === 'audio/mpeg');
+  const safeLang = String(lang || 'dub')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 16) || 'dub';
+
+  const r2Key = isDubUpload
+    ? `dubs/${req.user.id}/${crypto.randomUUID()}-${safeLang}.mp3`
+    : `users/${req.user.id}/${crypto.randomUUID()}-${sanitizeFileName(fileName)}`;
 
   try {
     const uploadUrl = await createPresignedUploadUrl({
@@ -76,7 +87,7 @@ exports.getStreamUrl = async (req, res) => {
     return res.status(400).json({ error: 'Invalid R2 object key.' });
   }
 
-  const isOwner = key.startsWith(`users/${req.user.id}/`);
+  const isOwner = isOwnedR2Key(key, req.user.id);
   const isAdmin = req.user.role === 'admin';
   let hasSharedAccess = false;
 
@@ -84,7 +95,7 @@ exports.getStreamUrl = async (req, res) => {
     if (getDBStatus()) {
       const sharedPlaylist = await Playlist.findOne({
         isSharedWithFriends: true,
-        'items.r2Key': key,
+        $or: [{ 'items.r2Key': key }, { 'items.dubs.r2Key': key }],
       })
         .select('_id')
         .lean();
@@ -118,7 +129,7 @@ exports.deleteObject = async (req, res) => {
     return res.status(400).json({ error: 'Invalid R2 object key.' });
   }
 
-  const isOwner = key.startsWith(`users/${req.user.id}/`);
+  const isOwner = isOwnedR2Key(key, req.user.id);
   const isAdmin = req.user.role === 'admin';
   if (!isOwner && !isAdmin) {
     return res.status(403).json({ error: 'Only the owner or an admin can delete this Cloud Vault file.' });
@@ -127,17 +138,25 @@ exports.deleteObject = async (req, res) => {
   try {
     await deleteR2Object({ key });
 
-    // Cleanly strip the deleted r2Key from any playlists referencing it
+    // Cleanly strip the deleted r2Key from any playlist items or item dubs referencing it
     if (getDBStatus()) {
-      await Playlist.updateMany(
-        { 'items.r2Key': key },
-        {
-          $set: { 'items.$[elem].r2Key': null },
-        },
-        {
-          arrayFilters: [{ 'elem.r2Key': key }],
-        }
-      ).catch(() => {});
+      await Promise.all([
+        Playlist.updateMany(
+          { 'items.r2Key': key },
+          {
+            $set: { 'items.$[elem].r2Key': null },
+          },
+          {
+            arrayFilters: [{ 'elem.r2Key': key }],
+          }
+        ).catch(() => {}),
+        Playlist.updateMany(
+          { 'items.dubs.r2Key': key },
+          {
+            $pull: { 'items.$[].dubs': { r2Key: key } },
+          }
+        ).catch(() => {}),
+      ]);
     }
 
     return res.json({ ok: true, deletedKey: key });

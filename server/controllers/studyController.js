@@ -597,6 +597,45 @@ exports.syncPlaylists = async (req, res) => {
     const ownedPlaylists = incoming.filter((pl) => pl && pl.id && pl.isOwner !== false);
     const keepIds = [];
 
+    // Load existing dubs per playlist item so concurrent device syncs never erase existing dubs
+    const existingDocs = await Playlist.find({ userId: req.user.id })
+      .select('playlistId items.id items.dubs')
+      .lean();
+    const existingDubsByKey = new Map();
+    for (const doc of existingDocs) {
+      for (const it of doc.items || []) {
+        if (it?.id && Array.isArray(it.dubs) && it.dubs.length > 0) {
+          existingDubsByKey.set(`${doc.playlistId}::${it.id}`, it.dubs);
+        }
+      }
+    }
+
+    const mergeItemDubs = (existingList, incomingList) => {
+      const byKey = new Map();
+      const ingest = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const d of list) {
+          if (!d || (!d.id && !d.lang)) continue;
+          const dubId = String(d.id || `dub:${d.lang}`).trim();
+          const lang = String(d.lang || '').trim();
+          if (!lang) continue;
+          const prev = byKey.get(dubId);
+          byKey.set(dubId, {
+            id: dubId,
+            lang,
+            label: String(d.label || prev?.label || lang).trim(),
+            voice: String(d.voice || prev?.voice || '').trim(),
+            r2Key: d.r2Key || prev?.r2Key || null,
+            sizeBytes: Number(d.sizeBytes) || Number(prev?.sizeBytes) || 0,
+            createdAt: d.createdAt ? new Date(d.createdAt) : prev?.createdAt || new Date(),
+          });
+        }
+      };
+      ingest(existingList);
+      ingest(incomingList);
+      return Array.from(byKey.values());
+    };
+
     for (const pl of ownedPlaylists) {
       const playlistId = String(pl.id).trim();
       if (!playlistId) continue;
@@ -614,6 +653,11 @@ exports.syncPlaylists = async (req, res) => {
                   : item.sourceType === 'local' && item.sourceUrl
                   ? 'youtube'
                   : item.sourceType || 'youtube';
+
+              const mergedDubs = mergeItemDubs(
+                existingDubsByKey.get(`${playlistId}::${id}`),
+                item.dubs
+              );
 
               return {
                 id,
@@ -640,6 +684,7 @@ exports.syncPlaylists = async (req, res) => {
                 addedAt: Number(item.addedAt) || Number(pl.createdAt) || Date.now(),
                 pinnedOffline: Boolean(item.pinnedOffline),
                 completedAt: item.completedAt ? Number(item.completedAt) : null,
+                dubs: mergedDubs,
               };
             })
         : [];

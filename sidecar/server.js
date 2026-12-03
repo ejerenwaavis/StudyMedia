@@ -6,6 +6,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 app.disable('x-powered-by');
@@ -15,10 +19,31 @@ const HOST = process.env.HOST || '127.0.0.1';
 const API_KEY = (process.env.API_KEY || '').trim();
 const YT_DLP_BIN = (process.env.YT_DLP_PATH || 'yt-dlp').trim();
 const FFMPEG_LOCATION = (process.env.FFMPEG_PATH || '').trim();
+const KOKORO_MODEL_DIR = (process.env.KOKORO_MODEL_DIR || path.join(__dirname, 'models')).trim();
 const MAX_CONCURRENT_JOBS = Number(process.env.MAX_CONCURRENT_JOBS) || 2;
 const MAX_FILESIZE = process.env.MAX_FILESIZE || '1.5G';
 const EXTRACT_TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS) || 900_000; // 15 minutes
+const DUB_TIMEOUT_MS = Number(process.env.DUB_TIMEOUT_MS) || 900_000; // 15 minutes
 const JOB_TTL_MS = 15 * 60_000; // 15 minutes for finished/abandoned jobs
+
+function resolveDubPythonBin() {
+  const candidates = [
+    process.env.PYTHON_BIN,
+    path.join(__dirname, '.venv', 'Scripts', 'python.exe'),
+    path.join(__dirname, '.venv', 'bin', 'python'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function isDubbingReady() {
+  const workerPath = path.join(__dirname, 'dub_worker.py');
+  const modelPath = path.join(KOKORO_MODEL_DIR, 'kokoro-v1.0.onnx');
+  const voicesPath = path.join(KOKORO_MODEL_DIR, 'voices-v1.0.bin');
+  return fs.existsSync(workerPath) && fs.existsSync(modelPath) && fs.existsSync(voicesPath);
+}
 
 const DEFAULT_ORIGINS = ['https://studymedia.aceddivision.com', 'http://localhost:5173'];
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
@@ -58,7 +83,11 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '16kb' }));
+// Allow up to 4MB JSON payloads on /dub/start for 2-hour WebVTT transcripts; 16kb elsewhere
+app.use((req, res, next) => {
+  const limit = req.path === '/dub/start' ? '4mb' : '16kb';
+  return express.json({ limit })(req, res, next);
+});
 app.use(
   cors({
     origin: (origin, cb) => {
@@ -85,8 +114,10 @@ app.use((err, req, res, next) => {
 // --- In-memory rate limiting, brute-force lockout & async job store ---
 const authFailMap = new Map(); // ip -> { count, resetAt }
 const extractRateMap = new Map(); // ip -> { count, resetAt }
-const jobs = new Map(); // jobId -> job object
+const jobs = new Map(); // jobId -> extraction job object
+const dubJobs = new Map(); // jobId -> AI dubbing job object
 let activeJobs = 0;
+let activeDubJobs = 0;
 
 function getClientIp(req) {
   const cfIp = req.headers['cf-connecting-ip'];
@@ -629,7 +660,199 @@ function startExtractionJob({ url, format, quality = 'max' }) {
   return job;
 }
 
-// Periodic 15-minute TTL sweeper for finished or abandoned jobs
+function cleanupDubJobFiles(jobId) {
+  const tmpDir = os.tmpdir();
+  const prefix = `studymedia-dub-${jobId}`;
+  fs.readdir(tmpDir, (err, files) => {
+    if (err || !Array.isArray(files)) return;
+    for (const file of files) {
+      if (file.startsWith(prefix)) {
+        fs.unlink(path.join(tmpDir, file), () => {});
+      }
+    }
+  });
+}
+
+function startDubbingJob({ vtt, sourceLang, targetLang, voice, totalDurationSec }) {
+  const jobId = crypto.randomBytes(8).toString('hex');
+  const payloadPath = path.join(os.tmpdir(), `studymedia-dub-${jobId}.json`);
+  const outputPath = path.join(os.tmpdir(), `studymedia-dub-${jobId}.mp3`);
+  const workerPath = path.join(__dirname, 'dub_worker.py');
+  const pythonBin = resolveDubPythonBin();
+
+  const job = {
+    id: jobId,
+    sourceLang: String(sourceLang || 'en').trim(),
+    targetLang: String(targetLang || sourceLang || 'es').trim(),
+    voice: String(voice || '').trim(),
+    state: 'queued', // 'queued' | 'running' | 'ready' | 'error' | 'cancelled'
+    phase: 'Starting AI dubbing...',
+    percent: 0,
+    error: null,
+    filePath: outputPath,
+    fileSize: 0,
+    stderrLines: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    completedAt: null,
+    proc: null,
+    killTimer: null,
+    jobReleased: false,
+    downloading: false,
+  };
+
+  const releaseDubJob = () => {
+    if (job.jobReleased) return;
+    job.jobReleased = true;
+    activeDubJobs = Math.max(0, activeDubJobs - 1);
+  };
+
+  dubJobs.set(jobId, job);
+  activeDubJobs += 1;
+
+  try {
+    fs.writeFileSync(
+      payloadPath,
+      JSON.stringify({
+        vtt,
+        sourceLang: job.sourceLang,
+        targetLang: job.targetLang,
+        voice: job.voice,
+        totalDurationSec: Number(totalDurationSec) || 0,
+        outputPath,
+        modelDir: KOKORO_MODEL_DIR,
+        ffmpegPath: FFMPEG_LOCATION,
+      }),
+      'utf8'
+    );
+  } catch (err) {
+    releaseDubJob();
+    job.state = 'error';
+    job.phase = 'Failed';
+    job.error = `Failed to write dub payload: ${err.message}`;
+    job.completedAt = Date.now();
+    return job;
+  }
+
+  console.log(
+    `[Dub ${jobId}] Starting Kokoro-82M dub (${job.sourceLang} -> ${job.targetLang}, voice: ${
+      job.voice || 'default'
+    })`
+  );
+
+  const proc = spawn(pythonBin, [workerPath, payloadPath], {
+    windowsHide: true,
+    env: {
+      ...process.env,
+      KOKORO_MODEL_DIR,
+      PYTHONIOENCODING: 'utf-8',
+    },
+  });
+  job.proc = proc;
+  job.state = 'running';
+
+  job.killTimer = setTimeout(() => {
+    if (job.state === 'ready' || job.state === 'error' || job.state === 'cancelled') return;
+    console.error(`[Dub ${jobId}] Timed out after ${Math.round(DUB_TIMEOUT_MS / 1000)}s`);
+    job.state = 'error';
+    job.phase = 'Timed out';
+    job.error = `AI dubbing timed out after ${Math.round(DUB_TIMEOUT_MS / 60_000)} minutes`;
+    job.completedAt = Date.now();
+    job.updatedAt = Date.now();
+    terminateProc(proc);
+    releaseDubJob();
+    cleanupDubJobFiles(jobId);
+  }, DUB_TIMEOUT_MS);
+
+  attachLineReader(proc.stdout, (line) => {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
+    job.updatedAt = Date.now();
+    try {
+      const msg = JSON.parse(trimmed);
+      if (msg.phase) job.phase = String(msg.phase);
+      if (typeof msg.percent === 'number' && Number.isFinite(msg.percent)) {
+        job.percent = Math.min(100, Math.max(0, Math.round(msg.percent)));
+      }
+      if (job.state === 'queued') job.state = 'running';
+    } catch {
+      // ignore non-JSON stdout lines
+    }
+  });
+
+  attachLineReader(proc.stderr, (line) => {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
+    job.updatedAt = Date.now();
+    job.stderrLines.push(trimmed);
+    if (job.stderrLines.length > 25) job.stderrLines.shift();
+  });
+
+  proc.on('error', (err) => {
+    clearTimeout(job.killTimer);
+    releaseDubJob();
+    cleanupDubJobFiles(jobId);
+    console.error(`[Dub ${jobId}] Failed to spawn dub_worker.py:`, err.message);
+    job.state = 'error';
+    job.phase = 'Launch failed';
+    job.error = `Failed to launch Python AI dub worker: ${err.message}`;
+    job.completedAt = Date.now();
+    job.updatedAt = Date.now();
+  });
+
+  proc.on('close', (code) => {
+    clearTimeout(job.killTimer);
+    releaseDubJob();
+    job.proc = null;
+
+    // Remove input JSON payload immediately
+    fs.unlink(payloadPath, () => {});
+
+    if (job.state === 'cancelled' || job.state === 'error') {
+      cleanupDubJobFiles(jobId);
+      return;
+    }
+
+    let fileSize = 0;
+    if (code === 0 && fs.existsSync(outputPath)) {
+      try {
+        fileSize = fs.statSync(outputPath).size;
+      } catch {
+        fileSize = 0;
+      }
+    }
+
+    if (code !== 0 || fileSize <= 0) {
+      const explicitLine = job.stderrLines.find((l) => l.startsWith('DUB_ERROR:'));
+      const detail = explicitLine
+        ? explicitLine.replace(/^DUB_ERROR:\s*/, '').trim()
+        : job.stderrLines.slice(-3).join(' | ') || `Dub worker exited with code ${code}`;
+
+      console.error(`[Dub ${jobId}] Failed (code ${code}): ${detail}`);
+      cleanupDubJobFiles(jobId);
+      job.state = 'error';
+      job.phase = 'Failed';
+      job.error = detail.slice(0, 450);
+      job.completedAt = Date.now();
+      job.updatedAt = Date.now();
+      return;
+    }
+
+    job.fileSize = fileSize;
+    job.state = 'ready';
+    job.percent = 100;
+    job.phase = 'Ready';
+    job.completedAt = Date.now();
+    job.updatedAt = Date.now();
+    console.log(
+      `[Dub ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(2)} MB MP3, ${job.targetLang})`
+    );
+  });
+
+  return job;
+}
+
+// Periodic 15-minute TTL sweeper for finished or abandoned extraction & dub jobs
 setInterval(() => {
   const now = Date.now();
   for (const [jobId, job] of jobs.entries()) {
@@ -642,6 +865,16 @@ setInterval(() => {
       console.log(`[Job ${jobId}] Expired and cleaned up (TTL)`);
     }
   }
+  for (const [jobId, job] of dubJobs.entries()) {
+    if (job.downloading) continue;
+    const refTime = job.completedAt || job.updatedAt || job.createdAt;
+    const isTerminal = job.state === 'ready' || job.state === 'error' || job.state === 'cancelled';
+    if (isTerminal && now - refTime > JOB_TTL_MS) {
+      cleanupDubJobFiles(jobId);
+      dubJobs.delete(jobId);
+      console.log(`[Dub ${jobId}] Expired and cleaned up (TTL)`);
+    }
+  }
 }, 60_000).unref();
 
 // Tier 1 Health Check (fast response for StudyMedia's 1.5s ping)
@@ -650,7 +883,9 @@ app.get('/health', requireApiKey, (req, res) => {
     status: 'ok',
     service: 'studymedia-sidecar',
     asyncJobs: true,
+    dubbingReady: isDubbingReady(),
     activeJobs,
+    activeDubJobs,
     maxConcurrentJobs: MAX_CONCURRENT_JOBS,
     maxFilesize: MAX_FILESIZE,
     timeoutSeconds: Math.round(EXTRACT_TIMEOUT_MS / 1000),
@@ -866,6 +1101,122 @@ app.post('/extract', requireApiKey, (req, res) => {
       jobs.delete(job.id);
     }
   });
+});
+
+// --- Phase 3: Async Kokoro-82M AI Dubbing Endpoints ---
+app.post('/dub/start', requireApiKey, (req, res) => {
+  if (activeDubJobs >= 1) {
+    return res
+      .status(503)
+      .json({ error: 'Another AI dubbing job is already running on the Home Sidecar. Retry shortly.' });
+  }
+  if (!isDubbingReady()) {
+    return res
+      .status(503)
+      .json({ error: 'Kokoro-82M model files or dub_worker.py not found on Home Sidecar.' });
+  }
+
+  const { vtt, sourceLang = 'en', targetLang = 'es', voice = '', totalDurationSec = 0 } =
+    req.body || {};
+
+  if (!vtt || typeof vtt !== 'string' || !vtt.trim()) {
+    return res.status(400).json({ error: 'Missing WebVTT captions (vtt) for AI dubbing.' });
+  }
+
+  const job = startDubbingJob({
+    vtt,
+    sourceLang,
+    targetLang,
+    voice,
+    totalDurationSec: Number(totalDurationSec) || 0,
+  });
+
+  return res.status(202).json({
+    jobId: job.id,
+    state: job.state,
+    phase: job.phase,
+    percent: job.percent,
+  });
+});
+
+app.get('/dub/status/:jobId', requireApiKey, (req, res) => {
+  const job = dubJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'Dubbing job not found or expired' });
+  }
+
+  return res.json({
+    jobId: job.id,
+    state: job.state,
+    phase: job.phase,
+    percent: job.percent,
+    error: job.error,
+    fileSize: job.fileSize,
+    targetLang: job.targetLang,
+    voice: job.voice,
+  });
+});
+
+app.get('/dub/download/:jobId', requireApiKey, (req, res) => {
+  const jobId = req.params.jobId;
+  const job = dubJobs.get(jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'Dubbing job not found or expired' });
+  }
+  if (job.state !== 'ready' || !job.filePath || !fs.existsSync(job.filePath)) {
+    return res.status(409).json({
+      error: job.error || `Dub job is not ready for download (state: ${job.state})`,
+    });
+  }
+
+  job.downloading = true;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    job.downloading = false;
+    cleanupDubJobFiles(jobId);
+    dubJobs.delete(jobId);
+  };
+
+  res.setHeader('Content-Type', 'audio/mpeg');
+  if (job.fileSize > 0) {
+    res.setHeader('Content-Length', String(job.fileSize));
+  }
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="dub-${jobId}-${job.targetLang}.mp3"`
+  );
+
+  const stream = fs.createReadStream(job.filePath);
+  stream.on('error', (err) => {
+    console.error(`[Dub ${jobId}] Stream error:`, err.message);
+    cleanup();
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream dubbed MP3' });
+  });
+  res.on('finish', cleanup);
+  res.on('close', cleanup);
+  stream.pipe(res);
+});
+
+app.post('/dub/cancel/:jobId', requireApiKey, (req, res) => {
+  const jobId = req.params.jobId;
+  const job = dubJobs.get(jobId);
+  if (!job) {
+    return res.json({ ok: true, alreadyGone: true });
+  }
+  clearTimeout(job.killTimer);
+  job.state = 'cancelled';
+  job.phase = 'Cancelled';
+  if (job.proc) terminateProc(job.proc);
+  if (!job.jobReleased) {
+    job.jobReleased = true;
+    activeDubJobs = Math.max(0, activeDubJobs - 1);
+  }
+  cleanupDubJobFiles(jobId);
+  dubJobs.delete(jobId);
+  console.log(`[Dub ${jobId}] Cancelled by client`);
+  return res.json({ ok: true });
 });
 
 // Reject all unknown routes cleanly

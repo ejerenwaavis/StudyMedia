@@ -150,6 +150,94 @@ export async function downloadR2ItemOffline({ item, onProgress }) {
 }
 
 /**
+ * Upload an AI-dubbed 128kbps MP3 Blob directly to Cloudflare R2 via Presigned PUT URL.
+ */
+export async function uploadDubBlobToR2({ blob, lang, fileName, onProgress }) {
+  if (!blob) throw new Error('Dub audio blob is required for Cloud Vault upload.');
+
+  const contentType = 'audio/mpeg';
+  const presignRes = await authFetch('/api/r2/upload-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'dub',
+      lang: lang || 'es',
+      fileName: fileName || `dub-${lang || 'es'}.mp3`,
+      contentType,
+      sizeBytes: blob.size,
+    }),
+  });
+
+  const presignData = await presignRes.json().catch(() => ({}));
+  if (!presignRes.ok || !presignData.uploadUrl || !presignData.r2Key) {
+    throw new Error(presignData.error || `Failed to obtain R2 upload URL (HTTP ${presignRes.status})`);
+  }
+
+  await new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', presignData.uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable) {
+        const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+        onProgress?.({ loaded: evt.loaded, total: evt.total, pct });
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.({ loaded: blob.size, total: blob.size, pct: 100 });
+        resolve();
+      } else {
+        reject(new Error(`Cloudflare R2 dub upload failed (HTTP ${xhr.status}).`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network/CORS error while uploading dub to Cloudflare R2.'));
+    xhr.send(blob);
+  });
+
+  return {
+    r2Key: presignData.r2Key,
+    sizeBytes: blob.size,
+  };
+}
+
+/**
+ * Download an R2 Cloud Vault dubbed MP3 via Presigned GET URL as an audio/mpeg Blob.
+ */
+export async function downloadR2DubBlob({ r2Key, onProgress }) {
+  if (!r2Key) throw new Error('Missing R2 key for dubbed audio.');
+  const streamUrl = await getR2StreamUrl(r2Key);
+  const res = await fetch(streamUrl);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch dubbed audio from Cloud Vault (HTTP ${res.status})`);
+  }
+  const totalBytes = Number(res.headers.get('content-length')) || 0;
+  let blob;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress?.({
+          loaded: received,
+          total: totalBytes,
+          pct: totalBytes > 0 ? Math.min(100, Math.round((received / totalBytes) * 100)) : null,
+        });
+      }
+    }
+    blob = new Blob(chunks, { type: 'audio/mpeg' });
+  } else {
+    blob = await res.blob();
+  }
+  return new Blob([blob], { type: 'audio/mpeg' });
+}
+
+/**
  * Delete an object from Cloudflare R2 to free bucket storage.
  */
 export async function deleteR2CloudObject(r2Key) {

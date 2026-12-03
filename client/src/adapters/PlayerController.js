@@ -20,6 +20,7 @@ export class PlayerController {
       onProgressSave: callbacks.onProgressSave || (() => {}),
       onEnded: callbacks.onEnded || (() => {}),
       onSubtitlesChange: callbacks.onSubtitlesChange || (() => {}),
+      onAudioTracksChange: callbacks.onAudioTracksChange || (() => {}),
     };
     this.adapter = null;
     this.currentSource = null;
@@ -132,10 +133,20 @@ export class PlayerController {
       onSubtitlesChange: (tracks) => {
         this.callbacks.onSubtitlesChange(Array.isArray(tracks) ? tracks : []);
       },
+      onAudioTracksChange: (tracks, activeTrackId) => {
+        this.callbacks.onAudioTracksChange(
+          Array.isArray(tracks) ? tracks : [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }],
+          activeTrackId || 'original'
+        );
+      },
     };
 
-    // Reset subtitle list on new track load (HTML5Adapter will emit tracks if present)
+    // Reset subtitle & audio track lists on new track load (HTML5Adapter will emit tracks if present)
     this.callbacks.onSubtitlesChange([]);
+    this.callbacks.onAudioTracksChange(
+      [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }],
+      'original'
+    );
 
     this.adapter = this._createAdapter(source, adapterCallbacks);
     await this.adapter.load(source, startTime, playbackRate);
@@ -215,6 +226,31 @@ export class PlayerController {
     if (typeof this.adapter?.setSubtitleTrack === 'function') {
       this.adapter.setSubtitleTrack(langOrNull);
     }
+  }
+
+  get activeAudioTrack() {
+    return typeof this.adapter?.getActiveAudioTrack === 'function'
+      ? this.adapter.getActiveAudioTrack()
+      : 'original';
+  }
+
+  getAudioTracks() {
+    return typeof this.adapter?.getAudioTracks === 'function'
+      ? this.adapter.getAudioTracks()
+      : [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }];
+  }
+
+  async setAudioTrack(trackId) {
+    if (typeof this.adapter?.setAudioTrack === 'function') {
+      return await this.adapter.setAudioTrack(trackId);
+    }
+  }
+
+  async refreshAudioTracks(sourceDubs = null) {
+    if (typeof this.adapter?.refreshAudioTracks === 'function') {
+      return await this.adapter.refreshAudioTracks(sourceDubs);
+    }
+    return this.getAudioTracks();
   }
 
   getCurrentTime() {

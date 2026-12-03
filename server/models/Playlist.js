@@ -1,5 +1,18 @@
 const mongoose = require('mongoose');
 
+const dubTrackSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    lang: { type: String, required: true },
+    label: { type: String, default: '' },
+    voice: { type: String, default: '' },
+    r2Key: { type: String, default: null },
+    sizeBytes: { type: Number, default: 0 },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const playlistItemSchema = new mongoose.Schema(
   {
     id: { type: String, required: true },
@@ -26,6 +39,7 @@ const playlistItemSchema = new mongoose.Schema(
     addedAt: { type: Number, default: () => Date.now() },
     pinnedOffline: { type: Boolean, default: false },
     completedAt: { type: Number, default: null },
+    dubs: { type: [dubTrackSchema], default: [] },
   },
   { _id: false }
 );

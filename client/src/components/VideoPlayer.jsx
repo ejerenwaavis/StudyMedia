@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import SpeedPopover from './SpeedPopover';
 import CaptionPopover from './CaptionPopover';
+import AudioTrackPopover from './AudioTrackPopover';
 import { PlayerController } from '../adapters/PlayerController';
 import { usePinchZoom } from '../hooks/usePinchZoom';
 import { formatTime } from '../utils/youtube';
@@ -79,6 +80,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     extractingItemId = null,
     extractProgress = null,
     extractError = null,
+    dubProgress = null,
+    dubError = null,
+    switchingAudioTrackId = null,
     hasPrevTrack = false,
     hasNextTrack = false,
     onStateChange,
@@ -91,6 +95,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onChangeVideoQuality,
     onChangeCaptionPref,
     onSubtitlesChange,
+    onAudioTracksChange,
+    onSelectAudioTrack,
+    onGenerateDub,
     onExitTheater,
     onReplaceWithLocalFile,
     onFetchViaSidecar,
@@ -119,8 +126,13 @@ const VideoPlayer = forwardRef(function VideoPlayer(
   const [interactMode, setInteractMode] = useState(false);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [captionMenuOpen, setCaptionMenuOpen] = useState(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [subtitleTracks, setSubtitleTracks] = useState([]);
   const [activeCaptionLang, setActiveCaptionLang] = useState(null);
+  const [audioTracks, setAudioTracks] = useState([
+    { id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true },
+  ]);
+  const [activeAudioTrack, setActiveAudioTrack] = useState('original');
 
   // 3-Tier Cascade State for Error 101/150
   const [sidecarHealth, setSidecarHealth] = useState('idle');
@@ -140,6 +152,8 @@ const VideoPlayer = forwardRef(function VideoPlayer(
   speedMenuOpenRef.current = speedMenuOpen;
   const captionMenuOpenRef = useRef(captionMenuOpen);
   captionMenuOpenRef.current = captionMenuOpen;
+  const audioMenuOpenRef = useRef(audioMenuOpen);
+  audioMenuOpenRef.current = audioMenuOpen;
 
   const latestPropsRef = useRef({});
   latestPropsRef.current = {
@@ -152,6 +166,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onProgressSave,
     onEnded,
     onSubtitlesChange,
+    onAudioTracksChange,
   };
 
   // Single canonical helper to show HUD and schedule 3.5s auto-hide (while playing & popovers closed)
@@ -160,10 +175,14 @@ const VideoPlayer = forwardRef(function VideoPlayer(
       setHudVisible(true);
       clearTimeout(hudTimerRef.current);
       hudTimerRef.current = null;
-      if ((theaterMode || isFullscreen) && !speedMenuOpenRef.current && !captionMenuOpenRef.current) {
+      const anyPopoverOpen =
+        speedMenuOpenRef.current || captionMenuOpenRef.current || audioMenuOpenRef.current;
+      if ((theaterMode || isFullscreen) && !anyPopoverOpen) {
         hudTimerRef.current = setTimeout(() => {
           hudTimerRef.current = null;
-          if (isPlayingRef.current && !speedMenuOpenRef.current && !captionMenuOpenRef.current) {
+          const stillOpen =
+            speedMenuOpenRef.current || captionMenuOpenRef.current || audioMenuOpenRef.current;
+          if (isPlayingRef.current && !stillOpen) {
             setHudVisible(false);
           }
         }, durationMs);
@@ -193,6 +212,22 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     (isOpen) => {
       captionMenuOpenRef.current = isOpen;
       setCaptionMenuOpen(isOpen);
+      if (isOpen) {
+        clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+        setHudVisible(true);
+      } else {
+        showHud(3500);
+      }
+    },
+    [showHud]
+  );
+
+  // Pause 3.5s HUD auto-hide while the Audio/Dub popover is open; resume when closed
+  const handleAudioMenuOpenChange = useCallback(
+    (isOpen) => {
+      audioMenuOpenRef.current = isOpen;
+      setAudioMenuOpen(isOpen);
       if (isOpen) {
         clearTimeout(hudTimerRef.current);
         hudTimerRef.current = null;
@@ -376,6 +411,15 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         controller.setSubtitleTrack(resolved);
         latestPropsRef.current.onSubtitlesChange?.(list, resolved);
       },
+      onAudioTracksChange: (tracks, activeId) => {
+        const list =
+          Array.isArray(tracks) && tracks.length > 0
+            ? tracks
+            : [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }];
+        setAudioTracks(list);
+        setActiveAudioTrack(activeId || 'original');
+        latestPropsRef.current.onAudioTracksChange?.(list, activeId || 'original');
+      },
     });
 
     controllerRef.current = controller;
@@ -454,6 +498,15 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     setSubtitleTrack(langOrNull) {
       setActiveCaptionLang(langOrNull || null);
       controllerRef.current?.setSubtitleTrack(langOrNull || null);
+    },
+    async setAudioTrack(trackId) {
+      return await controllerRef.current?.setAudioTrack(trackId);
+    },
+    async refreshAudioTracks(sourceDubs) {
+      return await controllerRef.current?.refreshAudioTracks(sourceDubs);
+    },
+    getAudioTracks() {
+      return controllerRef.current?.getAudioTracks() || [];
     },
     getCurrentTime() {
       return controllerRef.current?.getCurrentTime() || 0;
@@ -1222,6 +1275,38 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 onOpenChange={handleCaptionMenuOpenChange}
                 onSelectLang={(lang) => {
                   handleSelectCaptionLang(lang);
+                  showHud(3500);
+                }}
+              />
+
+              {/* Audio Track & Kokoro-82M AI Dubbing Popover (opens upward; pauses HUD auto-hide) */}
+              <AudioTrackPopover
+                tracks={audioTracks}
+                activeTrackId={activeAudioTrack}
+                hasCaptions={subtitleTracks.length > 0}
+                supportsDualAudio={Boolean(
+                  source &&
+                    ((source.isOfflineReady && source.localBlobId) ||
+                      source.sourceType === 'local' ||
+                      source.sourceType === 'direct' ||
+                      source.sourceType === 'r2' ||
+                      source.r2Key)
+                )}
+                sidecarConfigured={sidecarConfigured}
+                sidecarUrl={sidecarUrl}
+                sidecarApiKey={sidecarApiKey}
+                dubProgress={dubProgress}
+                dubError={dubError}
+                switchingTrackId={switchingAudioTrackId}
+                variant="hud"
+                align="right"
+                onOpenChange={handleAudioMenuOpenChange}
+                onSelectTrack={(trackId) => {
+                  onSelectAudioTrack?.(trackId);
+                  showHud(3500);
+                }}
+                onGenerateDub={(opts) => {
+                  onGenerateDub?.(opts);
                   showHud(3500);
                 }}
               />

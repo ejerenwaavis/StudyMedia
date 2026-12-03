@@ -2,6 +2,10 @@ node_modules/
 client/node_modules/
 sidecar/node_modules/
 sidecar/bin/
+sidecar/.venv/
+sidecar/models/
+__pycache__/
+*.pyc
 .env
 sidecar/.env
 *.log

@@ -261,6 +261,7 @@ export function normalizeQueueItem(item) {
     addedAt: Number(item.addedAt) || Date.parse(item.lastWatchedAt || '') || Date.now(),
     pinnedOffline: Boolean(item.pinnedOffline),
     completedAt: item.completedAt ? Number(item.completedAt) : null,
+    dubs: Array.isArray(item.dubs) ? item.dubs : [],
   };
 }
 
