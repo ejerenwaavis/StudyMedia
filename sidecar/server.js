@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -218,7 +218,8 @@ function findJobOutputFile(jobId, preferredExt) {
   const expected = path.join(tmpDir, `studymedia-${jobId}.${preferredExt}`);
   if (fs.existsSync(expected)) return expected;
 
-  // Fallback: locate any completed media file matching studymedia-<jobId>.* (excluding temp & subtitle files)
+  // Fallback: locate a completed FINAL media file matching studymedia-<jobId>.<ext>
+  // STRICTLY EXCLUDE unmerged yt-dlp intermediate fragments like .f616.mp4 / .f140.m4a!
   try {
     const prefix = `studymedia-${jobId}.`;
     const candidates = fs
@@ -226,6 +227,7 @@ function findJobOutputFile(jobId, preferredExt) {
       .filter(
         (f) =>
           f.startsWith(prefix) &&
+          !/\.f\d+\.[a-z0-9]+$/i.test(f) &&
           !f.endsWith('.part') &&
           !f.endsWith('.ytdl') &&
           !f.endsWith('.vtt') &&
@@ -241,6 +243,38 @@ function findJobOutputFile(jobId, preferredExt) {
     // ignore
   }
   return null;
+}
+
+function probeHasAudioStream(filePath) {
+  try {
+    const ffprobeBin = FFMPEG_LOCATION
+      ? path.join(
+          fs.statSync(FFMPEG_LOCATION).isDirectory()
+            ? FFMPEG_LOCATION
+            : path.dirname(FFMPEG_LOCATION),
+          process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'
+        )
+      : 'ffprobe';
+    const res = spawnSync(
+      ffprobeBin,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a',
+        '-show_entries',
+        'stream=codec_type,codec_name',
+        '-of',
+        'csv=p=0',
+        filePath,
+      ],
+      { encoding: 'utf8', timeout: 8000, windowsHide: true }
+    );
+    if (res.error || res.status !== 0) return true; // don't falsely reject if ffprobe unavailable
+    return Boolean((res.stdout || '').trim());
+  } catch {
+    return true;
+  }
 }
 
 function formatSubtitleLabel(rawLang) {
@@ -349,13 +383,14 @@ function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = tr
     ];
   }
 
-  // Separate best video + best audio merged cleanly via ffmpeg for crisp HD playback & zoom
+  // Separate best video + native AAC (m4a) audio merged cleanly via ffmpeg for universal playback
+  // (avoids silent Opus-in-MP4 on Android/Safari and guarantees crisp HD video + audio)
   const formatSelector =
     safeQuality === '720p'
-      ? 'bv*[height<=720]+ba/b[height<=720]'
+      ? 'bv*[height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'
       : safeQuality === '1080p'
-      ? 'bv*[height<=1080]+ba/b[height<=1080]'
-      : 'bv*+ba/b';
+      ? 'bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]'
+      : 'bv*+ba[ext=m4a]/bv*+ba/b';
 
   const subtitleArgs = includeSubtitles
     ? [
@@ -630,6 +665,20 @@ function startExtractionJob({ url, format, quality = 'max' }) {
         job.state = 'error';
         job.phase = 'Failed';
         job.error = detail.slice(0, 400);
+        job.completedAt = Date.now();
+        job.updatedAt = Date.now();
+        return;
+      }
+
+      // Safety verification: never deliver a silent video-only MP4!
+      if (!isAudio && !probeHasAudioStream(foundFile)) {
+        const detail =
+          'Merged MP4 had no audio stream (audio download or ffmpeg merge failed). Please retry or update yt-dlp.';
+        console.error(`[Job ${jobId}] Rejected silent output file: ${path.basename(foundFile)}`);
+        cleanupJobFiles(jobId);
+        job.state = 'error';
+        job.phase = 'Failed';
+        job.error = detail;
         job.completedAt = Date.now();
         job.updatedAt = Date.now();
         return;
