@@ -223,10 +223,14 @@ export class SequentialPlaylistDownloader {
 
           completed += 1;
 
+          const hasPlaceholderTitle =
+            !item.title || /^Lecture \(|^Loading /i.test(String(item.title).trim());
+
           onItemComplete?.(item, {
             sourceType: 'local',
             localBlobId: blobId,
             isOfflineReady: true,
+            ...(result.title && hasPlaceholderTitle ? { title: result.title } : {}),
             mimeType: result.mimeType,
             sizeBytes: result.sizeBytes,
             resolution: result.resolution || info.resolution || null,

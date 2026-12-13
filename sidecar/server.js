@@ -96,7 +96,7 @@ app.use(
     },
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'x-api-key'],
-    exposedHeaders: ['Content-Length', 'Content-Disposition', 'X-Media-Resolution'],
+    exposedHeaders: ['Content-Length', 'Content-Disposition', 'X-Media-Resolution', 'X-Media-Title'],
   })
 );
 
@@ -234,7 +234,8 @@ function findJobOutputFile(jobId, preferredExt) {
           !f.endsWith('.srt') &&
           !f.endsWith('.ass') &&
           !f.endsWith('.ttml') &&
-          !f.endsWith('.json')
+          !f.endsWith('.json') &&
+          !f.endsWith('.txt')
       );
     if (candidates.length > 0) {
       return path.join(tmpDir, candidates[0]);
@@ -377,7 +378,7 @@ function normalizeQuality(raw) {
   return 'max';
 }
 
-function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = true) {
+function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = true, titleFile = '') {
   const isAudio = format === 'mp3';
   const safeQuality = normalizeQuality(quality);
 
@@ -389,6 +390,7 @@ function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = tr
     '--restrict-filenames',
     '--max-filesize',
     MAX_FILESIZE,
+    ...(titleFile ? ['--print-to-file', 'title', titleFile] : []),
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
   ];
 
@@ -556,6 +558,7 @@ function startExtractionJob({ url, format, quality = 'max' }) {
   const safeQuality = normalizeQuality(quality);
   const jobId = crypto.randomBytes(8).toString('hex');
   const outTemplate = path.join(os.tmpdir(), `studymedia-${jobId}.%(ext)s`);
+  const titleFilePath = path.join(os.tmpdir(), `studymedia-${jobId}.title.txt`);
 
   const job = {
     id: jobId,
@@ -563,6 +566,7 @@ function startExtractionJob({ url, format, quality = 'max' }) {
     format: ext,
     quality: safeQuality,
     isAudio,
+    title: null,
     state: 'queued', // 'queued' | 'downloading' | 'merging' | 'ready' | 'error' | 'cancelled'
     percent: 0,
     phase: 'Starting yt-dlp...',
@@ -607,7 +611,7 @@ function startExtractionJob({ url, format, quality = 'max' }) {
   }, EXTRACT_TIMEOUT_MS);
 
   const launchAttempt = (includeSubtitles) => {
-    const args = buildYtDlpArgs(url, ext, safeQuality, outTemplate, includeSubtitles);
+    const args = buildYtDlpArgs(url, ext, safeQuality, outTemplate, includeSubtitles, titleFilePath);
     console.log(
       `[Job ${jobId}] Starting ${ext.toUpperCase()} (${isAudio ? 'audio-0' : safeQuality}${
         includeSubtitles && !isAudio ? ', subs' : ', no-subs'
@@ -714,8 +718,19 @@ function startExtractionJob({ url, format, quality = 'max' }) {
 
       const extractedSubtitles = isAudio ? [] : collectJobSubtitles(jobId);
 
+      let extractedTitle = null;
+      try {
+        if (fs.existsSync(titleFilePath)) {
+          const rawTitle = fs.readFileSync(titleFilePath, 'utf8').trim().split(/\r?\n/)[0]?.trim();
+          if (rawTitle) extractedTitle = rawTitle;
+        }
+      } catch {
+        // ignore title read failure
+      }
+
       job.filePath = foundFile;
       job.fileSize = fileSize;
+      job.title = extractedTitle;
       job.resolution = mediaProbe.resolution;
       job.videoWidth = mediaProbe.width;
       job.videoHeight = mediaProbe.height;
@@ -1024,6 +1039,7 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     format: job.format,
     quality: job.quality,
     resolution: job.resolution || null,
+    title: job.title || null,
     subtitles:
       job.state === 'ready'
         ? (job.subtitles || []).map(({ lang, label }) => ({ lang, label }))
@@ -1079,7 +1095,18 @@ app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
   if (job.resolution) {
     res.setHeader('X-Media-Resolution', job.resolution);
   }
-  res.setHeader('Content-Disposition', `inline; filename="lecture-${jobId}.${job.format}"`);
+  if (job.title) {
+    res.setHeader('X-Media-Title', encodeURIComponent(job.title));
+  }
+  const safeDownloadName = (job.title || `lecture-${jobId}`)
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120) || `lecture-${jobId}`;
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="${safeDownloadName.replace(/"/g, '')}.${job.format}"`
+  );
 
   const stream = fs.createReadStream(job.filePath);
   stream.on('error', (err) => {

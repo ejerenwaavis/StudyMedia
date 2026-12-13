@@ -293,6 +293,7 @@ export async function extractViaSidecar({
   let transientFailures = 0;
   let readyFileSize = 0;
   let readyResolution = null;
+  let readyTitle = null;
   let hasReadySubtitles = false;
 
   while (true) {
@@ -384,6 +385,7 @@ export async function extractViaSidecar({
     if (status.state === 'ready') {
       readyFileSize = status.fileSize || 0;
       readyResolution = status.resolution || null;
+      readyTitle = status.title || null;
       hasReadySubtitles = Array.isArray(status.subtitles) && status.subtitles.length > 0;
       break;
     }
@@ -472,11 +474,30 @@ export async function extractViaSidecar({
     blob = await dlRes.blob();
   }
 
+  let headerTitle = null;
+  const rawHeaderTitle = dlRes.headers.get('x-media-title');
+  if (rawHeaderTitle) {
+    try {
+      headerTitle = decodeURIComponent(rawHeaderTitle).trim() || null;
+    } catch {
+      headerTitle = rawHeaderTitle.trim() || null;
+    }
+  }
+  const resolvedTitle = headerTitle || readyTitle || null;
+  const safeBaseName = resolvedTitle
+    ? resolvedTitle
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120)
+    : `studymedia-${Date.now()}`;
+
   return {
     blob,
     mimeType,
     sizeBytes: blob.size,
-    fileName: `studymedia-${Date.now()}.${ext}`,
+    title: resolvedTitle,
+    fileName: `${safeBaseName || `studymedia-${Date.now()}`}.${ext}`,
     resolution: dlRes.headers.get('x-media-resolution') || readyResolution || null,
     subtitles,
   };

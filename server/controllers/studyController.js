@@ -219,15 +219,50 @@ exports.getMediaMetadata = async (req, res) => {
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`;
     const response = await fetch(oembedUrl);
-    if (!response.ok) {
-      return res.status(404).json({ error: 'Could not resolve YouTube metadata' });
+    if (response.ok) {
+      const data = await response.json();
+      return res.json({
+        title: data.title || 'YouTube Lecture',
+        author: data.author_name || '',
+        thumbnail: data.thumbnail_url || '',
+      });
     }
-    const data = await response.json();
-    return res.json({
-      title: data.title || 'YouTube Lecture',
-      author: data.author_name || '',
-      thumbnail: data.thumbnail_url || '',
+
+    // Fallback for embed-disabled videos (YouTube oEmbed returns 401 Unauthorized on Error 101/150 videos!)
+    const watchRes = await fetch(targetUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: 'CONSENT=YES+1',
+      },
     });
+    if (watchRes.ok) {
+      const html = await watchRes.text();
+      const ogTitleMatch =
+        html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
+        html.match(/<meta\s+name="title"\s+content="([^"]+)"/i) ||
+        html.match(/<title>([^<]+)<\/title>/i);
+      const rawTitle = ogTitleMatch ? decodeXmlEntities(ogTitleMatch[1]).replace(/\s*-\s*YouTube\s*$/i, '').trim() : '';
+      const authorMatch = html.match(/"author":"([^"]+)"/);
+      const durMatch = html.match(/"lengthSeconds":"(\d+)"/);
+      const thumbMatch = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+
+      if (rawTitle) {
+        return res.json({
+          title: rawTitle,
+          author: authorMatch ? decodeXmlEntities(authorMatch[1]) : '',
+          thumbnail: thumbMatch
+            ? decodeXmlEntities(thumbMatch[1])
+            : videoId
+            ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`
+            : '',
+          duration: durMatch ? Number(durMatch[1]) || 0 : 0,
+        });
+      }
+    }
+
+    return res.status(404).json({ error: 'Could not resolve YouTube metadata' });
   } catch (err) {
     return res.status(502).json({ error: 'Metadata fetch failed', details: err.message });
   }

@@ -111,6 +111,7 @@ function SortableQueueCard({
   onMoveQueueItem,
   onRemove,
   onDeleteLocalFile,
+  onExportLocalFile,
   onTogglePinOffline,
   onUploadToR2,
   onSaveR2Offline,
@@ -463,6 +464,18 @@ function SortableQueueCard({
             </button>
           )}
 
+          {item.isOfflineReady && onExportLocalFile && (
+            <button
+              type="button"
+              onClick={() => onExportLocalFile(item)}
+              className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
+              title="Save a copy directly to your device Downloads / Recent Files folder"
+            >
+              <Download className="h-2.5 w-2.5" />
+              Save to Files
+            </button>
+          )}
+
           {item.isOfflineReady && onDeleteLocalFile && (
             <button
               type="button"
@@ -602,6 +615,7 @@ export default function QueuePanel({
   onRemoveFromQueue,
   onDeleteHistoryItem,
   onDeleteLocalFile,
+  onExportLocalFile,
   onTogglePinOffline,
   onUploadToR2,
   onSaveR2Offline,
@@ -1297,6 +1311,7 @@ export default function QueuePanel({
                     onMoveQueueItem={activePlaylist?.isOwner !== false ? onMoveQueueItem : null}
                     onRemove={activePlaylist?.isOwner !== false ? onRemoveFromQueue : null}
                     onDeleteLocalFile={onDeleteLocalFile}
+                    onExportLocalFile={onExportLocalFile}
                     onTogglePinOffline={onTogglePinOffline}
                     onUploadToR2={onUploadToR2}
                     onSaveR2Offline={onSaveR2Offline}
@@ -1340,6 +1355,7 @@ export default function QueuePanel({
                 onMoveQueueItem={null}
                 onRemove={onDeleteHistoryItem}
                 onDeleteLocalFile={onDeleteLocalFile}
+                onExportLocalFile={onExportLocalFile}
                 onTogglePinOffline={onTogglePinOffline}
                 onUploadToR2={onUploadToR2}
                 onSaveR2Offline={onSaveR2Offline}

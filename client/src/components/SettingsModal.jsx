@@ -38,7 +38,7 @@ export default function SettingsModal({
   doubleTapWindow,
   autoPlayNext = true,
   offlineStorageCapMB = 2048,
-  autoCleanupWatched = true,
+  autoCleanupWatched = false,
   workspaceId,
   dbConnected,
   r2Configured = false,
@@ -82,7 +82,7 @@ export default function SettingsModal({
     setDtWindow(doubleTapWindow);
     setAutoNext(autoPlayNext);
     setStorageCapMB(offlineStorageCapMB || 2048);
-    setCleanupWatched(autoCleanupWatched !== undefined ? Boolean(autoCleanupWatched) : true);
+    setCleanupWatched(Boolean(autoCleanupWatched));
     setWsId(workspaceId);
     setScUrl(sidecarUrl);
     setScKey(sidecarApiKey);
@@ -365,7 +365,7 @@ export default function SettingsModal({
                     Auto-cleanup watched offline episodes
                   </p>
                   <p className="text-[11px] text-zinc-500">
-                    Frees local IndexedDB blobs once finished (≥95%) while keeping playlist entries intact. Pin any lecture to keep it offline.
+                    Off by default. When enabled, frees local IndexedDB blobs only after a lecture finishes completely and you move to another video. Pin any lecture to keep it offline.
                   </p>
                 </div>
                 <input
@@ -544,7 +544,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v3.7 • Dec 13
+              StudyMedia v3.8 • Dec 13
             </span>
             <div className="flex items-center gap-2">
               <button

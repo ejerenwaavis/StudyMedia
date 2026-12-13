@@ -75,7 +75,7 @@ const userSettingsSchema = new mongoose.Schema(
     },
     autoCleanupWatched: {
       type: Boolean,
-      default: true,
+      default: false,
     },
     playlists: {
       type: mongoose.Schema.Types.Mixed,

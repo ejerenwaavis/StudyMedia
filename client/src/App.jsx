@@ -444,7 +444,7 @@ export default function App() {
     Number(initialLocal?.offlineStorageCapMB) || 2048
   );
   const [autoCleanupWatched, setAutoCleanupWatched] = useState(
-    initialLocal?.autoCleanupWatched !== undefined ? Boolean(initialLocal.autoCleanupWatched) : true
+    initialLocal?.autoCleanupWatched !== undefined ? Boolean(initialLocal.autoCleanupWatched) : false
   );
   const [audioOnlyMode, setAudioOnlyMode] = useState(initialLocal?.audioOnlyMode || false);
   const [syncingPlaylistIds, setSyncingPlaylistIds] = useState({});
@@ -513,6 +513,7 @@ export default function App() {
   const playlistsRef = useRef(playlists);
   playlistsRef.current = playlists;
   const cleanedUpCompletedIdsRef = useRef(new Set());
+  const pendingCleanupItemIdRef = useRef(null);
   const autoSyncTriggeredRef = useRef(false);
 
   const wakeLock = useWakeLock(true);
@@ -1035,11 +1036,27 @@ export default function App() {
     };
   }, [offlineStorageCapMB, autoCleanupWatched, stripLocalBlobKeepItem]);
 
+  // Only run optional watched auto-cleanup AFTER playback has moved away from the finished video
+  useEffect(() => {
+    const pendingId = pendingCleanupItemIdRef.current;
+    if (pendingId && pendingId !== activeItemId) {
+      pendingCleanupItemIdRef.current = null;
+      cleanupCompletedItemOfflineBlob(pendingId);
+    }
+  }, [activeItemId, cleanupCompletedItemOfflineBlob]);
+
   // Auto-advance strictly to the next playable item when a video ends (keeps fullscreen active)
   const handleAutoAdvance = useCallback(() => {
-    // Run auto-cleanup for the finished lecture regardless of autoPlayNext
+    // Mark completed, and if autoCleanupWatched is enabled, defer cleanup until we switch away
+    // so playback NEVER abruptly stops or unloads the active video!
     if (activeItemId) {
-      cleanupCompletedItemOfflineBlob(activeItemId);
+      updateItemAcrossAll(activeItemId, (i) => ({
+        ...i,
+        completedAt: i.completedAt || Date.now(),
+      }));
+      if (autoCleanupWatched) {
+        pendingCleanupItemIdRef.current = activeItemId;
+      }
     }
 
     if (!autoPlayNext) return;
@@ -1061,11 +1078,12 @@ export default function App() {
     }
   }, [
     autoPlayNext,
+    autoCleanupWatched,
     playingPlaylistItems,
     activeItemId,
     isOnline,
     syncSettingsToServer,
-    cleanupCompletedItemOfflineBlob,
+    updateItemAcrossAll,
   ]);
 
   const seekIntervalRef = useRef(seekInterval);
@@ -1419,7 +1437,7 @@ export default function App() {
 
   // Upgrade an existing item (e.g. Error 101/150 restricted video) to a local IndexedDB copy
   const handleReplaceWithLocalFile = useCallback(
-    async (targetItem, file, subtitles = [], resolutionHint = null) => {
+    async (targetItem, file, subtitles = [], resolutionHint = null, titleHint = null) => {
       if (!targetItem || !file) return;
       setLocalImportProgress({ current: 1, total: 1, fileName: file.name });
       try {
@@ -1432,6 +1450,10 @@ export default function App() {
 
         const cleanSubs = Array.isArray(subtitles) ? subtitles : [];
         const resolvedRes = resolutionHint || info.resolution || null;
+        const hasPlaceholderTitle =
+          !targetItem.title || /^Lecture \(|^Loading /i.test(String(targetItem.title).trim());
+        const resolvedTitle =
+          titleHint && hasPlaceholderTitle ? titleHint : targetItem.title;
 
         await saveMediaFile({
           id: blobId,
@@ -1446,6 +1468,7 @@ export default function App() {
 
         updateItemAcrossAll(targetItem.id, (i) => ({
           ...i,
+          ...(resolvedTitle ? { title: resolvedTitle } : {}),
           sourceType: 'local',
           localBlobId: blobId,
           isOfflineReady: true,
@@ -1545,7 +1568,8 @@ export default function App() {
           targetItem,
           fileLike,
           result.subtitles || [],
-          result.resolution || null
+          result.resolution || null,
+          result.title || null
         );
         setTimeout(() => {
           playerRef.current?.play?.();
@@ -2073,7 +2097,7 @@ export default function App() {
       if (!activeItemId) return;
       const nowIso = new Date().toISOString();
       const effectiveDur = dur > 0 ? dur : activeItem?.duration || 0;
-      const reachedEnd = effectiveDur > 0 && time / effectiveDur >= 0.95;
+      const reachedEnd = effectiveDur > 0 && time / effectiveDur >= 0.98;
 
       updateItemAcrossAll(activeItemId, (i) => ({
         ...i,
@@ -2083,9 +2107,8 @@ export default function App() {
         ...(reachedEnd && !i.completedAt ? { completedAt: Date.now() } : {}),
       }));
 
-      if (reachedEnd) {
-        cleanupCompletedItemOfflineBlob(activeItemId);
-      }
+      // NOTE: Never delete an offline blob during active playback (progress save)!
+      // Auto-cleanup only triggers after genuine 'ended' AND moving away to another video.
 
       if (
         isOnline &&
@@ -2177,6 +2200,44 @@ export default function App() {
       ).catch(() => {});
     }
   };
+
+  // Export a locally cached IndexedDB Blob straight into the device's Downloads / Recent Files folder
+  const handleExportLocalToDownloads = useCallback(
+    async (item) => {
+      const blobId = item?.localBlobId || (item?.sourceType === 'local' ? item.id : null);
+      if (!blobId) return;
+      try {
+        const record = await getMediaFile(blobId);
+        if (!record || !record.blob) {
+          showNotice('Offline media file not found in browser storage.', 'error');
+          return;
+        }
+        const isAudio = (record.mimeType || item.mimeType || '').toLowerCase().startsWith('audio/');
+        const ext = isAudio ? 'mp3' : 'mp4';
+        const cleanTitle = (item.title || record.fileName || 'StudyMedia-Lecture')
+          .replace(/\.[^.]+$/, '')
+          .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
+        const downloadName = `${cleanTitle || 'StudyMedia-Lecture'}.${ext}`;
+
+        const url = URL.createObjectURL(record.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = downloadName;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showNotice(`Saved "${downloadName}" to your Downloads folder!`, 'success');
+      } catch (err) {
+        showNotice(err?.message || 'Could not export file to Downloads.', 'error');
+      }
+    },
+    [showNotice]
+  );
 
   // Delete ONLY the IndexedDB blob for an offline item to free phone storage
   const handleDeleteLocalFile = async (item) => {
@@ -2661,6 +2722,7 @@ export default function App() {
     onRemoveFromQueue: handleRemoveFromQueue,
     onDeleteHistoryItem: handleDeleteHistoryItem,
     onDeleteLocalFile: handleDeleteLocalFile,
+    onExportLocalFile: handleExportLocalToDownloads,
     onUploadToR2: handleUploadToR2,
     onSaveR2Offline: handleSaveR2Offline,
     onDeleteFromR2: handleDeleteFromR2,
@@ -3407,9 +3469,7 @@ export default function App() {
           setDoubleTapWindow(next.doubleTapWindow);
           setAutoPlayNext(next.autoPlayNext);
           setOfflineStorageCapMB(next.offlineStorageCapMB || 2048);
-          setAutoCleanupWatched(
-            next.autoCleanupWatched !== undefined ? Boolean(next.autoCleanupWatched) : true
-          );
+          setAutoCleanupWatched(Boolean(next.autoCleanupWatched));
           setWorkspaceId(next.workspaceId);
           setSidecarUrl(next.sidecarUrl || '');
           setSidecarApiKey(next.sidecarApiKey || '');
@@ -3421,8 +3481,7 @@ export default function App() {
             doubleTapWindow: next.doubleTapWindow,
             autoPlayNext: next.autoPlayNext,
             offlineStorageCapMB: next.offlineStorageCapMB || 2048,
-            autoCleanupWatched:
-              next.autoCleanupWatched !== undefined ? Boolean(next.autoCleanupWatched) : true,
+            autoCleanupWatched: Boolean(next.autoCleanupWatched),
             workspaceId: next.workspaceId,
             sidecarUrl: next.sidecarUrl || '',
             sidecarApiKey: next.sidecarApiKey || '',
