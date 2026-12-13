@@ -21,6 +21,7 @@ export class PlayerController {
       onEnded: callbacks.onEnded || (() => {}),
       onSubtitlesChange: callbacks.onSubtitlesChange || (() => {}),
       onAudioTracksChange: callbacks.onAudioTracksChange || (() => {}),
+      onMediaMeta: callbacks.onMediaMeta || (() => {}),
     };
     this.adapter = null;
     this.currentSource = null;
@@ -138,6 +139,9 @@ export class PlayerController {
           Array.isArray(tracks) ? tracks : [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }],
           activeTrackId || 'original'
         );
+      },
+      onMediaMeta: (meta) => {
+        this.callbacks.onMediaMeta(meta);
       },
     };
 

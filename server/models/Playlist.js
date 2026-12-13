@@ -33,6 +33,7 @@ const playlistItemSchema = new mongoose.Schema(
     lastPosition: { type: Number, default: 0 },
     mimeType: { type: String, default: null },
     sizeBytes: { type: Number, default: null },
+    resolution: { type: String, default: null },
     queueOrder: { type: Number, default: 0 },
     lastWatchedAt: { type: String, default: null },
     publishedAt: { type: String, default: null },

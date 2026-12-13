@@ -229,6 +229,7 @@ export class SequentialPlaylistDownloader {
             isOfflineReady: true,
             mimeType: result.mimeType,
             sizeBytes: result.sizeBytes,
+            resolution: result.resolution || info.resolution || null,
             thumbnail: item.thumbnail || info.thumbnailDataUrl || null,
             duration: info.duration > 0 ? info.duration : item.duration || 0,
             hasSubtitles: (result.subtitles?.length || 0) > 0,

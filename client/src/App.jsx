@@ -255,6 +255,7 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
           ? 'r2'
           : item.sourceType,
       sizeBytes: localCopy.sizeBytes || item.sizeBytes || null,
+      resolution: localCopy.resolution || item.resolution || null,
       lastPosition: Math.max(item.lastPosition || 0, localCopy.lastPosition || 0),
       pinnedOffline: Boolean(item.pinnedOffline || localCopy.pinnedOffline),
       publishedAt: item.publishedAt || localCopy.publishedAt || null,
@@ -1335,6 +1336,7 @@ export default function App() {
             sizeBytes: file.size,
             thumbnailDataUrl: info.thumbnailDataUrl,
             duration: info.duration,
+            resolution: info.resolution || null,
             queueOrder: idx,
           });
 
@@ -1417,7 +1419,7 @@ export default function App() {
 
   // Upgrade an existing item (e.g. Error 101/150 restricted video) to a local IndexedDB copy
   const handleReplaceWithLocalFile = useCallback(
-    async (targetItem, file, subtitles = []) => {
+    async (targetItem, file, subtitles = [], resolutionHint = null) => {
       if (!targetItem || !file) return;
       setLocalImportProgress({ current: 1, total: 1, fileName: file.name });
       try {
@@ -1429,6 +1431,7 @@ export default function App() {
         }
 
         const cleanSubs = Array.isArray(subtitles) ? subtitles : [];
+        const resolvedRes = resolutionHint || info.resolution || null;
 
         await saveMediaFile({
           id: blobId,
@@ -1448,6 +1451,7 @@ export default function App() {
           isOfflineReady: true,
           mimeType: file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4'),
           sizeBytes: file.size,
+          resolution: resolvedRes,
           thumbnail: i.thumbnail || info.thumbnailDataUrl || null,
           duration: info.duration > 0 ? info.duration : i.duration,
           hasSubtitles: cleanSubs.length > 0,
@@ -1537,7 +1541,12 @@ export default function App() {
         });
 
         const fileLike = new File([result.blob], result.fileName, { type: result.mimeType });
-        await handleReplaceWithLocalFile(targetItem, fileLike, result.subtitles || []);
+        await handleReplaceWithLocalFile(
+          targetItem,
+          fileLike,
+          result.subtitles || [],
+          result.resolution || null
+        );
         setTimeout(() => {
           playerRef.current?.play?.();
         }, 250);
@@ -2373,6 +2382,16 @@ export default function App() {
     setActiveAudioTrackId(activeId || 'original');
   }, []);
 
+  const handleMediaMeta = useCallback(
+    (meta) => {
+      if (!activeItemId || !meta?.resolution) return;
+      updateItemAcrossAll(activeItemId, (item) =>
+        item.resolution === meta.resolution ? item : { ...item, resolution: meta.resolution }
+      );
+    },
+    [activeItemId, updateItemAcrossAll]
+  );
+
   const handleSelectAudioTrack = useCallback(
     async (trackId) => {
       if (!playerRef.current?.setAudioTrack) return;
@@ -2991,6 +3010,7 @@ export default function App() {
                   onChangeCaptionPref={handleChangeCaptionPref}
                   onSubtitlesChange={handleSubtitlesChange}
                   onAudioTracksChange={handleAudioTracksChange}
+                  onMediaMeta={handleMediaMeta}
                   onSelectAudioTrack={handleSelectAudioTrack}
                   onGenerateDub={handleGenerateDub}
                   onTimeUpdate={(cur, dur) => {
@@ -3052,6 +3072,7 @@ export default function App() {
                     onChangeCaptionPref={handleChangeCaptionPref}
                     onSubtitlesChange={handleSubtitlesChange}
                     onAudioTracksChange={handleAudioTracksChange}
+                    onMediaMeta={handleMediaMeta}
                     onSelectAudioTrack={handleSelectAudioTrack}
                     onGenerateDub={handleGenerateDub}
                     onTimeUpdate={(cur, dur) => {
@@ -3078,6 +3099,11 @@ export default function App() {
                     {activeItem?.isOfflineReady && (
                       <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
                         Offline Ready
+                      </span>
+                    )}
+                    {activeItem?.isOfflineReady && activeItem?.resolution && (
+                      <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-amber-500/30">
+                        {activeItem.resolution}
                       </span>
                     )}
                   </div>
@@ -3303,6 +3329,7 @@ export default function App() {
                     onChangeCaptionPref={handleChangeCaptionPref}
                     onSubtitlesChange={handleSubtitlesChange}
                     onAudioTracksChange={handleAudioTracksChange}
+                    onMediaMeta={handleMediaMeta}
                     onSelectAudioTrack={handleSelectAudioTrack}
                     onGenerateDub={handleGenerateDub}
                     onTimeUpdate={(cur, dur) => {

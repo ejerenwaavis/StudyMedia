@@ -678,6 +678,7 @@ exports.syncPlaylists = async (req, res) => {
                 lastPosition: Number(item.lastPosition) || 0,
                 mimeType: item.mimeType || null,
                 sizeBytes: item.sizeBytes ? Number(item.sizeBytes) : null,
+                resolution: item.resolution || null,
                 queueOrder: idx,
                 lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
                 publishedAt: item.publishedAt || null,

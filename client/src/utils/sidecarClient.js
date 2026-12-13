@@ -292,6 +292,7 @@ export async function extractViaSidecar({
   // Step 2: Poll job status every 1000ms until 'ready' or 'error'
   let transientFailures = 0;
   let readyFileSize = 0;
+  let readyResolution = null;
   let hasReadySubtitles = false;
 
   while (true) {
@@ -382,6 +383,7 @@ export async function extractViaSidecar({
 
     if (status.state === 'ready') {
       readyFileSize = status.fileSize || 0;
+      readyResolution = status.resolution || null;
       hasReadySubtitles = Array.isArray(status.subtitles) && status.subtitles.length > 0;
       break;
     }
@@ -475,6 +477,7 @@ export async function extractViaSidecar({
     mimeType,
     sizeBytes: blob.size,
     fileName: `studymedia-${Date.now()}.${ext}`,
+    resolution: dlRes.headers.get('x-media-resolution') || readyResolution || null,
     subtitles,
   };
 }

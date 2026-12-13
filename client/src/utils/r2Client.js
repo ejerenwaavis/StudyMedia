@@ -144,6 +144,7 @@ export async function downloadR2ItemOffline({ item, onProgress }) {
     isOfflineReady: true,
     mimeType: contentType,
     sizeBytes: blob.size,
+    resolution: info.resolution || item.resolution || null,
     thumbnail: item.thumbnail || info.thumbnailDataUrl || null,
     duration: info.duration > 0 ? info.duration : item.duration || 0,
   };

@@ -261,6 +261,19 @@ function SortableQueueCard({
               </span>
             )}
 
+            {item.isOfflineReady && item.resolution && (
+              <span
+                title={`Downloaded video resolution: ${item.resolution}`}
+                className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                  item.resolution === '4K' || item.resolution === '1440p' || item.resolution === '1080p'
+                    ? 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
+                    : 'bg-zinc-800 text-zinc-300'
+                }`}
+              >
+                {item.resolution}
+              </span>
+            )}
+
             {item.r2Key && (
               <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-300">
                 <Cloud className="h-2.5 w-2.5" />

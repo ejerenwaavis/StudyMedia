@@ -1,5 +1,11 @@
 import { MediaAdapter } from './MediaAdapter';
-import { getMediaFile, getMediaDub, listMediaDubs, saveMediaDub } from '../storage/mediaDB';
+import {
+  getMediaFile,
+  getMediaDub,
+  listMediaDubs,
+  saveMediaDub,
+  formatResolutionLabel,
+} from '../storage/mediaDB';
 import { isAudioItem } from '../utils/sourceDetector';
 import { getR2StreamUrl, downloadR2DubBlob } from '../utils/r2Client';
 
@@ -503,6 +509,16 @@ export class HTML5Adapter extends MediaAdapter {
 
       this.callbacks.onReady();
       this.callbacks.onTimeUpdate(this.getCurrentTime(), dur);
+      if (!isAudio && mediaEl.videoHeight > 0) {
+        const resolution = formatResolutionLabel(mediaEl.videoWidth, mediaEl.videoHeight);
+        if (resolution) {
+          this.callbacks.onMediaMeta?.({
+            width: mediaEl.videoWidth,
+            height: mediaEl.videoHeight,
+            resolution,
+          });
+        }
+      }
 
       // Attempt autoplay; ignore browser gesture blocks gracefully
       mediaEl.play().catch(() => {

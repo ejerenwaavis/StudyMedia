@@ -96,7 +96,7 @@ app.use(
     },
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'x-api-key'],
-    exposedHeaders: ['Content-Length', 'Content-Disposition'],
+    exposedHeaders: ['Content-Length', 'Content-Disposition', 'X-Media-Resolution'],
   })
 );
 
@@ -245,7 +245,20 @@ function findJobOutputFile(jobId, preferredExt) {
   return null;
 }
 
-function probeHasAudioStream(filePath) {
+function formatResolutionLabel(width, height) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  if (h >= 2100 || w >= 3800) return '4K';
+  if (h >= 1400 || w >= 2500) return '1440p';
+  if (h >= 1000 || w >= 1700) return '1080p';
+  if (h >= 700 || w >= 1150) return '720p';
+  if (h >= 460) return '480p';
+  if (h >= 340) return '360p';
+  if (h > 0) return `${h}p`;
+  return null;
+}
+
+function probeMediaInfo(filePath) {
   try {
     const ffprobeBin = FFMPEG_LOCATION
       ? path.join(
@@ -260,20 +273,31 @@ function probeHasAudioStream(filePath) {
       [
         '-v',
         'error',
-        '-select_streams',
-        'a',
         '-show_entries',
-        'stream=codec_type,codec_name',
+        'stream=codec_type,width,height',
         '-of',
-        'csv=p=0',
+        'json',
         filePath,
       ],
       { encoding: 'utf8', timeout: 8000, windowsHide: true }
     );
-    if (res.error || res.status !== 0) return true; // don't falsely reject if ffprobe unavailable
-    return Boolean((res.stdout || '').trim());
+    if (res.error || res.status !== 0) {
+      return { hasAudio: true, width: 0, height: 0, resolution: null };
+    }
+    const parsed = JSON.parse(res.stdout || '{}');
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const hasAudio = streams.some((s) => s.codec_type === 'audio');
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const width = Number(videoStream?.width) || 0;
+    const height = Number(videoStream?.height) || 0;
+    return {
+      hasAudio,
+      width,
+      height,
+      resolution: formatResolutionLabel(width, height),
+    };
   } catch {
-    return true;
+    return { hasAudio: true, width: 0, height: 0, resolution: null };
   }
 }
 
@@ -670,8 +694,12 @@ function startExtractionJob({ url, format, quality = 'max' }) {
         return;
       }
 
-      // Safety verification: never deliver a silent video-only MP4!
-      if (!isAudio && !probeHasAudioStream(foundFile)) {
+      // Safety verification: never deliver a silent video-only MP4, and capture exact resolution!
+      const mediaProbe = isAudio
+        ? { hasAudio: true, width: 0, height: 0, resolution: null }
+        : probeMediaInfo(foundFile);
+
+      if (!isAudio && !mediaProbe.hasAudio) {
         const detail =
           'Merged MP4 had no audio stream (audio download or ffmpeg merge failed). Please retry or update yt-dlp.';
         console.error(`[Job ${jobId}] Rejected silent output file: ${path.basename(foundFile)}`);
@@ -688,6 +716,9 @@ function startExtractionJob({ url, format, quality = 'max' }) {
 
       job.filePath = foundFile;
       job.fileSize = fileSize;
+      job.resolution = mediaProbe.resolution;
+      job.videoWidth = mediaProbe.width;
+      job.videoHeight = mediaProbe.height;
       job.subtitles = extractedSubtitles;
       job.state = 'ready';
       job.percent = 100;
@@ -697,9 +728,11 @@ function startExtractionJob({ url, format, quality = 'max' }) {
       job.completedAt = Date.now();
       job.updatedAt = Date.now();
       console.log(
-        `[Job ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB, ${
-          extractedSubtitles.length
-        } caption track${extractedSubtitles.length === 1 ? '' : 's'}) -> ${path.basename(foundFile)}`
+        `[Job ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB${
+          mediaProbe.resolution ? `, ${mediaProbe.resolution}` : ''
+        }, ${extractedSubtitles.length} caption track${
+          extractedSubtitles.length === 1 ? '' : 's'
+        }) -> ${path.basename(foundFile)}`
       );
     });
   };
@@ -990,6 +1023,7 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     fileSize: job.fileSize,
     format: job.format,
     quality: job.quality,
+    resolution: job.resolution || null,
     subtitles:
       job.state === 'ready'
         ? (job.subtitles || []).map(({ lang, label }) => ({ lang, label }))
@@ -1041,6 +1075,9 @@ app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
   res.setHeader('Content-Type', job.isAudio ? 'audio/mpeg' : 'video/mp4');
   if (job.fileSize > 0) {
     res.setHeader('Content-Length', String(job.fileSize));
+  }
+  if (job.resolution) {
+    res.setHeader('X-Media-Resolution', job.resolution);
   }
   res.setHeader('Content-Disposition', `inline; filename="lecture-${jobId}.${job.format}"`);
 

@@ -238,6 +238,22 @@ export async function getTotalStoredBytes() {
 }
 
 /**
+ * Format video pixel dimensions into a clean resolution badge (4K, 1440p, 1080p, 720p, etc.).
+ */
+export function formatResolutionLabel(width, height) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  if (h >= 2100 || w >= 3800) return '4K';
+  if (h >= 1400 || w >= 2500) return '1440p';
+  if (h >= 1000 || w >= 1700) return '1080p';
+  if (h >= 700 || w >= 1150) return '720p';
+  if (h >= 460) return '480p';
+  if (h >= 340) return '360p';
+  if (h > 0) return `${h}p`;
+  return null;
+}
+
+/**
  * Format bytes into human-readable string (e.g. "1.2 GB", "420 MB").
  */
 export function formatBytes(bytes) {
@@ -333,22 +349,41 @@ export function extractMediaInfo(fileOrBlob, seekSeconds = 5) {
     mediaEl.crossOrigin = 'anonymous';
 
     const timeoutId = setTimeout(() => {
+      const vw = mediaEl.videoWidth || 0;
+      const vh = mediaEl.videoHeight || 0;
       finish({
         thumbnailDataUrl: null,
         duration: Number.isFinite(mediaEl.duration) ? mediaEl.duration : 0,
         isAudio,
+        videoWidth: vw,
+        videoHeight: vh,
+        resolution: isAudio ? null : formatResolutionLabel(vw, vh),
       });
     }, 8000);
 
     mediaEl.onerror = () => {
-      finish({ thumbnailDataUrl: null, duration: 0, isAudio });
+      finish({
+        thumbnailDataUrl: null,
+        duration: 0,
+        isAudio,
+        videoWidth: 0,
+        videoHeight: 0,
+        resolution: null,
+      });
     };
 
     mediaEl.onloadedmetadata = () => {
       const duration = Number.isFinite(mediaEl.duration) ? mediaEl.duration : 0;
 
       if (isAudio) {
-        finish({ thumbnailDataUrl: null, duration, isAudio: true });
+        finish({
+          thumbnailDataUrl: null,
+          duration,
+          isAudio: true,
+          videoWidth: 0,
+          videoHeight: 0,
+          resolution: null,
+        });
         return;
       }
 
@@ -368,9 +403,12 @@ export function extractMediaInfo(fileOrBlob, seekSeconds = 5) {
     };
 
     const captureFrame = (duration) => {
+      const rawW = mediaEl.videoWidth || 0;
+      const rawH = mediaEl.videoHeight || 0;
+      const resolution = formatResolutionLabel(rawW, rawH);
       try {
-        const vw = mediaEl.videoWidth || 480;
-        const vh = mediaEl.videoHeight || 270;
+        const vw = rawW || 480;
+        const vh = rawH || 270;
         const targetWidth = Math.min(480, vw);
         const targetHeight = Math.round((vh / vw) * targetWidth) || 270;
 
@@ -381,13 +419,27 @@ export function extractMediaInfo(fileOrBlob, seekSeconds = 5) {
         if (ctx) {
           ctx.drawImage(mediaEl, 0, 0, targetWidth, targetHeight);
           const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-          finish({ thumbnailDataUrl: dataUrl, duration, isAudio: false });
+          finish({
+            thumbnailDataUrl: dataUrl,
+            duration,
+            isAudio: false,
+            videoWidth: rawW,
+            videoHeight: rawH,
+            resolution,
+          });
           return;
         }
       } catch {
         // Canvas draw failed (unsupported codec / tainted)
       }
-      finish({ thumbnailDataUrl: null, duration, isAudio: false });
+      finish({
+        thumbnailDataUrl: null,
+        duration,
+        isAudio: false,
+        videoWidth: rawW,
+        videoHeight: rawH,
+        resolution,
+      });
     };
 
     mediaEl.onseeked = () => {

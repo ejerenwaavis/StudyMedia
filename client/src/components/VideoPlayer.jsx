@@ -96,6 +96,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onChangeCaptionPref,
     onSubtitlesChange,
     onAudioTracksChange,
+    onMediaMeta,
     onSelectAudioTrack,
     onGenerateDub,
     onExitTheater,
@@ -167,6 +168,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onEnded,
     onSubtitlesChange,
     onAudioTracksChange,
+    onMediaMeta,
   };
 
   // Single canonical helper to show HUD and schedule 3.5s auto-hide (while playing & popovers closed)
@@ -419,6 +421,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
         setAudioTracks(list);
         setActiveAudioTrack(activeId || 'original');
         latestPropsRef.current.onAudioTracksChange?.(list, activeId || 'original');
+      },
+      onMediaMeta: (meta) => {
+        latestPropsRef.current.onMediaMeta?.(meta);
       },
     });
 
