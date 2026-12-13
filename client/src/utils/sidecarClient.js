@@ -234,6 +234,8 @@ export async function extractViaSidecar({
   url,
   format = 'mp4',
   quality = 'max',
+  primarySubLangOnly = false,
+  primarySubLang = 'en',
   signal,
   onProgress,
 }) {
@@ -261,7 +263,13 @@ export async function extractViaSidecar({
   const startRes = await fetch(`${cleanUrl}/extract/start`, {
     method: 'POST',
     headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ url, format, quality: resolvedQuality }),
+    body: JSON.stringify({
+      url,
+      format,
+      quality: resolvedQuality,
+      primarySubLangOnly: Boolean(primarySubLangOnly),
+      primarySubLang: String(primarySubLang || 'en'),
+    }),
     signal,
   });
 
@@ -270,9 +278,13 @@ export async function extractViaSidecar({
   }
 
   if (!startRes.ok) {
-    throw new Error(
-      await readErrorMessage(startRes, `Failed to start extraction (HTTP ${startRes.status})`)
+    const errMsg = await readErrorMessage(
+      startRes,
+      `Failed to start extraction (HTTP ${startRes.status})`
     );
+    const err = new Error(errMsg);
+    if (startRes.status === 429) err.isRateLimit429 = true;
+    throw err;
   }
 
   const startData = await startRes.json().catch(() => ({}));
@@ -357,7 +369,16 @@ export async function extractViaSidecar({
     const status = await statusRes.json().catch(() => ({}));
 
     if (status.state === 'error') {
-      throw new Error(status.error || 'Sidecar extraction failed.');
+      const rawErr = String(status.error || 'Sidecar extraction failed.');
+      const is429 =
+        Boolean(status.rateLimited) ||
+        /\[RATE_LIMIT_429\]|HTTP Error 429|429:\s*Too Many Requests|too many requests|rate.?limit/i.test(
+          rawErr
+        );
+      const cleanErrMsg = rawErr.replace(/^\[RATE_LIMIT_429\]\s*/i, '').trim();
+      const err = new Error(cleanErrMsg || 'Sidecar extraction failed.');
+      if (is429) err.isRateLimit429 = true;
+      throw err;
     }
 
     if (status.state === 'cancelled') {
@@ -664,6 +685,129 @@ export async function generateDubViaSidecar({
   return {
     blob: new Blob([blob], { type: 'audio/mpeg' }),
     mimeType: 'audio/mpeg',
+    sizeBytes: blob.size,
+  };
+}
+
+/**
+ * Enqueue a background AI dubbing job into the Home Sidecar's sequential cron worker (sidecar/dubQueue.json).
+ */
+export async function enqueueDubViaSidecar({
+  baseUrl,
+  apiKey,
+  videoId,
+  title = '',
+  url = '',
+  playlistId = '',
+  sourceLang = 'en',
+  targetLang = 'es',
+  targetLabel = '',
+  voice = '',
+  totalDurationSec = 0,
+  vtt = '',
+  r2UploadUrl = '',
+  r2Key = '',
+  apiBaseUrl = '',
+  authToken = '',
+}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+
+  if (!cleanUrl || !resolvedKey) {
+    throw new Error('Home Sidecar URL and API key must be configured in Settings.');
+  }
+
+  const res = await fetch(`${cleanUrl}/dub/queue`, {
+    method: 'POST',
+    headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      videoId,
+      title,
+      url,
+      playlistId,
+      sourceLang,
+      targetLang,
+      targetLabel,
+      voice,
+      totalDurationSec: Number(totalDurationSec) || 0,
+      vtt,
+      r2UploadUrl,
+      r2Key,
+      apiBaseUrl,
+      authToken,
+    }),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+  }
+  if (!res.ok) {
+    throw new Error(
+      await readErrorMessage(res, `Failed to enqueue background dub (HTTP ${res.status})`)
+    );
+  }
+
+  return res.json();
+}
+
+/**
+ * Fetch status of background queued AI dubs from the Home Sidecar.
+ */
+export async function fetchDubQueueStatus({ baseUrl, apiKey, videoId = '' } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  if (!cleanUrl || !resolvedKey) {
+    return { cronRunning: false, pendingCount: 0, items: [] };
+  }
+
+  const qs = videoId ? `?videoId=${encodeURIComponent(videoId)}` : '';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${cleanUrl}/dub/queue/status${qs}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(resolvedKey),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return { cronRunning: false, pendingCount: 0, items: [] };
+    const data = await res.json().catch(() => ({}));
+    return {
+      cronRunning: Boolean(data?.cronRunning),
+      pendingCount: Number(data?.pendingCount) || 0,
+      items: Array.isArray(data?.items) ? data.items : [],
+    };
+  } catch {
+    clearTimeout(timer);
+    return { cronRunning: false, pendingCount: 0, items: [] };
+  }
+}
+
+/**
+ * Download a completed background-queued 128kbps MP3 dub from the Home Sidecar.
+ */
+export async function downloadQueuedDubViaSidecar({ baseUrl, apiKey, queueId }) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  if (!cleanUrl || !resolvedKey) {
+    throw new Error('Home Sidecar URL and API key must be configured in Settings.');
+  }
+
+  const res = await fetch(`${cleanUrl}/dub/queue/download/${encodeURIComponent(queueId)}`, {
+    method: 'GET',
+    headers: buildAuthHeaders(resolvedKey),
+  });
+  if (!res.ok) {
+    throw new Error(
+      await readErrorMessage(res, `Failed to download queued dub MP3 (HTTP ${res.status})`)
+    );
+  }
+  const blob = await res.blob();
+  return {
+    blob: new Blob([blob], { type: 'audio/mpeg' }),
     sizeBytes: blob.size,
   };
 }

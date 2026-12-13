@@ -82,6 +82,8 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     extractError = null,
     dubProgress = null,
     dubError = null,
+    queuedDubs = [],
+    isQueueingDub = false,
     switchingAudioTrackId = null,
     hasPrevTrack = false,
     hasNextTrack = false,
@@ -99,6 +101,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onMediaMeta,
     onSelectAudioTrack,
     onGenerateDub,
+    onQueueBackgroundDub,
     onExitTheater,
     onReplaceWithLocalFile,
     onFetchViaSidecar,
@@ -1289,6 +1292,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 tracks={audioTracks}
                 activeTrackId={activeAudioTrack}
                 hasCaptions={subtitleTracks.length > 0}
+                hasYouTubeUrl={Boolean(getExternalUrl(source))}
                 supportsDualAudio={Boolean(
                   source &&
                     ((source.isOfflineReady && source.localBlobId) ||
@@ -1302,6 +1306,8 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 sidecarApiKey={sidecarApiKey}
                 dubProgress={dubProgress}
                 dubError={dubError}
+                queuedDubs={queuedDubs}
+                isQueueingDub={isQueueingDub}
                 switchingTrackId={switchingAudioTrackId}
                 variant="hud"
                 align="right"
@@ -1312,6 +1318,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 }}
                 onGenerateDub={(opts) => {
                   onGenerateDub?.(opts);
+                  showHud(3500);
+                }}
+                onQueueBackgroundDub={(opts) => {
+                  onQueueBackgroundDub?.(opts);
                   showHud(3500);
                 }}
               />

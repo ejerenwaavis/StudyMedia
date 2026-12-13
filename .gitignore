@@ -4,6 +4,8 @@ sidecar/node_modules/
 sidecar/bin/
 sidecar/.venv/
 sidecar/models/
+sidecar/dubQueue.json
+sidecar/dubs/
 __pycache__/
 *.pyc
 .env

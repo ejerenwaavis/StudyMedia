@@ -50,6 +50,7 @@ import {
   RefreshCw,
   ArrowUpDown,
   Pin,
+  FolderOpen,
 } from 'lucide-react';
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
@@ -604,6 +605,8 @@ export default function QueuePanel({
   batchDownload = null,
   batchErrors = {},
   syncingPlaylistIds = {},
+  folderStatus = null,
+  onReconnectDeviceFolder,
   onSelectPlaylist,
   onCreatePlaylist,
   onRenamePlaylist,
@@ -779,6 +782,25 @@ export default function QueuePanel({
         onChange={handleFileChange}
         className="hidden"
       />
+
+      {/* 1-Tap Reconnect Study Folder Pill when browser permission requires a gesture */}
+      {folderStatus?.linked && folderStatus?.permission !== 'granted' && onReconnectDeviceFolder && (
+        <button
+          type="button"
+          onClick={onReconnectDeviceFolder}
+          className="mb-2 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-left text-[11px] font-semibold text-amber-300 transition hover:bg-amber-500/20"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="truncate">
+              Reconnect Study Folder ({folderStatus.folderName || 'StudyMedia'})
+            </span>
+          </span>
+          <span className="shrink-0 rounded-md bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-black">
+            1-Tap Allow
+          </span>
+        </button>
+      )}
 
       {/* Tabs + Google Drive–Style View Toggle (Details vs Thumbnails) */}
       <div className="mb-2.5 flex shrink-0 items-center gap-2">
@@ -1171,7 +1193,13 @@ export default function QueuePanel({
 
               {batchDownload.activeItemTitle && (
                 <p className="truncate text-[10px] text-zinc-400">
-                  {batchDownload.phase === 'extracting' ? 'Extracting: ' : 'Saving: '}
+                  {batchDownload.status === 'cooldown'
+                    ? 'Up next: '
+                    : batchDownload.status === 'backoff'
+                    ? 'Auto-retrying: '
+                    : batchDownload.phase === 'extracting'
+                    ? 'Extracting: '
+                    : 'Current: '}
                   {batchDownload.activeItemTitle}
                 </p>
               )}

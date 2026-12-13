@@ -1,15 +1,26 @@
 import { authFetch } from './authClient.js';
 import { getMediaFile, saveMediaFile, extractMediaInfo, deleteMediaFile } from '../storage/mediaDB.js';
+import {
+  getActiveFolderHandle,
+  readMediaFromFolder,
+  saveMediaToFolder,
+} from '../storage/folderStorage.js';
 
 /**
- * Upload an IndexedDB Blob directly to Cloudflare R2 using a 15-minute Presigned PUT URL.
+ * Upload a local Device Folder file or IndexedDB Blob directly to Cloudflare R2 using a 15-minute Presigned PUT URL.
  * Uses XMLHttpRequest for live upload percentage tracking.
  */
 export async function uploadLocalItemToR2({ item, onProgress }) {
   const blobId = item.localBlobId || item.id;
-  const record = await getMediaFile(blobId);
+  let record = null;
+  if (getActiveFolderHandle()) {
+    record = await readMediaFromFolder(item.id || blobId).catch(() => null);
+  }
   if (!record || !record.blob) {
-    throw new Error('Local media file not found in IndexedDB.');
+    record = await getMediaFile(blobId);
+  }
+  if (!record || !record.blob) {
+    throw new Error('Local media file not found in Device Folder or IndexedDB.');
   }
 
   const contentType = record.mimeType || item.mimeType || record.blob.type || 'video/mp4';
@@ -123,24 +134,42 @@ export async function downloadR2ItemOffline({ item, onProgress }) {
   const fileName = item.r2Key.split('/').pop() || `${item.title || 'lecture'}.mp4`;
   const fileLike = new File([blob], fileName, { type: contentType });
   const info = await extractMediaInfo(fileLike, 5);
-  const blobId = `r2-offline:${item.id}:${Date.now()}`;
 
-  if (item.localBlobId) {
-    await deleteMediaFile(item.localBlobId).catch(() => {});
+  let blobId = `r2-offline:${item.id}:${Date.now()}`;
+  let storageBackend = 'idb';
+
+  if (getActiveFolderHandle()) {
+    try {
+      const savedFolder = await saveMediaToFolder(item.id, {
+        blob,
+        mimeType: contentType,
+      });
+      blobId = savedFolder.localBlobId;
+      storageBackend = 'folder';
+    } catch {
+      storageBackend = 'idb';
+    }
   }
 
-  await saveMediaFile({
-    id: blobId,
-    fileName,
-    mimeType: contentType,
-    sizeBytes: blob.size,
-    blob,
-    thumbnailDataUrl: item.thumbnail || info.thumbnailDataUrl || null,
-    duration: info.duration > 0 ? info.duration : item.duration || 0,
-  });
+  if (storageBackend === 'idb') {
+    if (item.localBlobId && !String(item.localBlobId).startsWith('folder:')) {
+      await deleteMediaFile(item.localBlobId).catch(() => {});
+    }
+
+    await saveMediaFile({
+      id: blobId,
+      fileName,
+      mimeType: contentType,
+      sizeBytes: blob.size,
+      blob,
+      thumbnailDataUrl: item.thumbnail || info.thumbnailDataUrl || null,
+      duration: info.duration > 0 ? info.duration : item.duration || 0,
+    });
+  }
 
   return {
     localBlobId: blobId,
+    storageBackend,
     isOfflineReady: true,
     mimeType: contentType,
     sizeBytes: blob.size,

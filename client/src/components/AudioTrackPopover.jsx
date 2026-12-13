@@ -7,6 +7,7 @@ import {
   Sparkles,
   Loader2,
   AlertCircle,
+  Clock,
 } from 'lucide-react';
 import {
   checkSidecarHealth,
@@ -22,15 +23,19 @@ export default function AudioTrackPopover({
   tracks = [{ id: 'original', lang: 'original', label: 'Original Audio', isOriginal: true }],
   activeTrackId = 'original',
   hasCaptions = false,
+  hasYouTubeUrl = false,
   supportsDualAudio = false,
   sidecarConfigured = false,
   sidecarUrl = '',
   sidecarApiKey = '',
   dubProgress = null, // null | { phase, percent }
   dubError = null,
+  queuedDubs = [],
+  isQueueingDub = false,
   switchingTrackId = null,
   onSelectTrack,
   onGenerateDub,
+  onQueueBackgroundDub,
   onOpenChange,
   variant = 'study', // 'study' | 'hud'
   align = 'right', // 'left' | 'right' | 'center'
@@ -95,7 +100,13 @@ export default function AudioTrackPopover({
   }, [selectedLang, selectedVoice]);
 
   const dubTracks = (tracks || []).filter((t) => !t.isOriginal && t.id !== 'original');
-  const existingLangSet = new Set(dubTracks.map((t) => String(t.lang || '').toLowerCase().split('-')[0]));
+  const activeQueuedJobs = (queuedDubs || []).filter(
+    (q) => q && (q.state === 'queued' || q.state === 'running')
+  );
+  const existingLangSet = new Set([
+    ...dubTracks.map((t) => String(t.lang || '').toLowerCase().split('-')[0]),
+    ...activeQueuedJobs.map((q) => String(q.targetLang || '').toLowerCase().split('-')[0]),
+  ]);
   const remainingLanguages = DUB_LANGUAGES.filter((l) => !existingLangSet.has(l.code));
   const selectableLanguages = remainingLanguages.length > 0 ? remainingLanguages : DUB_LANGUAGES;
 
@@ -109,6 +120,7 @@ export default function AudioTrackPopover({
 
   const isDubActive = activeTrackId && activeTrackId !== 'original';
   const isGenerating = Boolean(dubProgress);
+  const hasBackgroundRunning = activeQueuedJobs.length > 0;
   const activeDub = dubTracks.find((t) => t.id === activeTrackId);
 
   const alignClass =
@@ -125,6 +137,8 @@ export default function AudioTrackPopover({
             ? 'border-emerald-400/70 bg-emerald-500/25 text-emerald-300'
             : isDubActive
             ? 'border-amber-400/70 bg-amber-500/25 text-amber-300'
+            : hasBackgroundRunning
+            ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
             : 'border-white/15 bg-black/45 text-zinc-100 hover:border-amber-400/60 hover:bg-white/15'
         }`
       : `flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
@@ -132,12 +146,20 @@ export default function AudioTrackPopover({
             ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
             : isDubActive
             ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+            : hasBackgroundRunning
+            ? 'border-sky-500/45 bg-sky-500/15 text-sky-300'
             : 'border-zinc-700 bg-obsidian-800 text-zinc-200 hover:border-amber-500/60 hover:text-white'
         }`;
 
   const voicesForLang = DUB_VOICES_BY_LANG[selectedLang] || [];
   const canGenerateNow =
     !isGenerating && supportsDualAudio && hasCaptions && sidecarOnline && !checkingSidecar;
+  const canQueueBackground =
+    !isQueueingDub &&
+    (hasCaptions || hasYouTubeUrl) &&
+    sidecarOnline &&
+    !checkingSidecar &&
+    Boolean(onQueueBackgroundDub);
 
   return (
     <div
@@ -157,6 +179,8 @@ export default function AudioTrackPopover({
             ? `AI Dubbing: ${dubProgress.phase}`
             : isDubActive
             ? `Audio Track: ${activeDub?.label || activeTrackId}`
+            : hasBackgroundRunning
+            ? `${activeQueuedJobs.length} background dub(s) queued`
             : 'Audio Track & AI Dubbing'
         }
         className={triggerClass}
@@ -171,6 +195,8 @@ export default function AudioTrackPopover({
             ? `${dubProgress.percent ?? 0}%`
             : isDubActive
             ? (activeDub?.lang || 'DUB').toUpperCase().slice(0, 3)
+            : hasBackgroundRunning
+            ? `Dub•${activeQueuedJobs.length}`
             : 'Dub'}
         </span>
       </button>
@@ -179,7 +205,7 @@ export default function AudioTrackPopover({
         <div
           role="dialog"
           aria-label="Audio tracks and AI dubbing"
-          className={`absolute bottom-full ${alignClass} z-50 mb-2 w-72 overflow-hidden rounded-xl border border-zinc-700/90 bg-obsidian-950/95 p-2 shadow-2xl backdrop-blur-md`}
+          className={`absolute bottom-full ${alignClass} z-50 mb-2 w-76 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-xl border border-zinc-700/90 bg-obsidian-950/95 p-2 shadow-2xl backdrop-blur-md`}
         >
           <div className="mb-1 flex items-center justify-between px-1.5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
@@ -276,6 +302,37 @@ export default function AudioTrackPopover({
             })}
           </div>
 
+          {/* Active Background Cron Queue Items */}
+          {activeQueuedJobs.length > 0 && (
+            <div className="mt-2 space-y-1 rounded-lg border border-sky-500/30 bg-sky-500/10 p-2">
+              <p className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-sky-300">
+                <Clock className="h-2.5 w-2.5" />
+                Background Dub Queue ({activeQueuedJobs.length})
+              </p>
+              {activeQueuedJobs.map((job) => (
+                <div
+                  key={job.queueId}
+                  className="flex items-center justify-between gap-2 text-[10px] text-zinc-200"
+                >
+                  <span className="truncate font-semibold">
+                    {job.targetLabel || job.targetLang?.toUpperCase()}
+                    {job.voice ? ` (${job.voice})` : ''}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-sky-300">
+                    {job.state === 'running' ? (
+                      <>
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        {job.percent ?? 0}%
+                      </>
+                    ) : (
+                      'Queued'
+                    )}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Live Dubbing Progress Bar */}
           {isGenerating && (
             <div className="mt-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-2">
@@ -307,7 +364,7 @@ export default function AudioTrackPopover({
             <div className="flex items-center justify-between px-1">
               <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
                 <Sparkles className="h-3 w-3 text-amber-400" />
-                + Generate New Language
+                + AI Dub (Kokoro-82M)
               </span>
               {checkingSidecar ? (
                 <Loader2 className="h-3 w-3 animate-spin text-zinc-500" />
@@ -322,24 +379,24 @@ export default function AudioTrackPopover({
               )}
             </div>
 
-            {!supportsDualAudio ? (
+            {!checkingSidecar && !sidecarOnline ? (
+              <p className="rounded-lg border border-zinc-800 bg-obsidian-900/80 px-2.5 py-2 text-[11px] leading-snug text-zinc-400">
+                Connect Home Sidecar to generate or queue new dubs. Existing Offline &amp; Cloud Ready dubs remain playable anytime.
+              </p>
+            ) : !supportsDualAudio && !hasYouTubeUrl ? (
               <p className="px-1 text-[11px] leading-snug text-zinc-500">
                 Save or fetch this video offline first to unlock synced AI dubbed audio tracks.
               </p>
-            ) : !hasCaptions ? (
+            ) : !hasCaptions && !hasYouTubeUrl ? (
               <p className="px-1 text-[11px] leading-snug text-zinc-500">
                 No captions found for this lecture. Re-fetch via Home Sidecar (MP4) to extract captions for AI dubbing.
-              </p>
-            ) : !checkingSidecar && !sidecarOnline ? (
-              <p className="rounded-lg border border-zinc-800 bg-obsidian-900/80 px-2.5 py-2 text-[11px] leading-snug text-zinc-400">
-                Connect Home Sidecar to generate new dubs. Existing Offline &amp; Cloud Ready dubs remain playable anytime.
               </p>
             ) : (
               <div className="space-y-1.5 px-0.5">
                 <div className="grid grid-cols-2 gap-1.5">
                   <select
                     value={selectedLang}
-                    disabled={isGenerating}
+                    disabled={isGenerating || isQueueingDub}
                     onChange={(e) => setSelectedLang(e.target.value)}
                     aria-label="Target dubbing language"
                     className="rounded-lg border border-zinc-700 bg-obsidian-900 px-2 py-1.5 text-[11px] font-medium text-white focus:border-amber-500 focus:outline-none disabled:opacity-50"
@@ -357,7 +414,7 @@ export default function AudioTrackPopover({
 
                   <select
                     value={selectedVoice}
-                    disabled={isGenerating}
+                    disabled={isGenerating || isQueueingDub}
                     onChange={(e) => setSelectedVoice(e.target.value)}
                     aria-label="Kokoro voice"
                     className="rounded-lg border border-zinc-700 bg-obsidian-900 px-2 py-1.5 text-[11px] font-medium text-white focus:border-amber-500 focus:outline-none disabled:opacity-50"
@@ -370,31 +427,62 @@ export default function AudioTrackPopover({
                   </select>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={!canGenerateNow}
-                  onClick={() => {
-                    const langObj = DUB_LANGUAGES.find((l) => l.code === selectedLang);
-                    onGenerateDub?.({
-                      targetLang: selectedLang,
-                      targetLabel: langObj?.label || selectedLang,
-                      voice: selectedVoice,
-                    });
-                  }}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-black transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {isGenerating ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Generating...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Generate AI Dub (Kokoro-82M)
-                    </>
-                  )}
-                </button>
+                {supportsDualAudio && hasCaptions && (
+                  <button
+                    type="button"
+                    disabled={!canGenerateNow}
+                    onClick={() => {
+                      const langObj = DUB_LANGUAGES.find((l) => l.code === selectedLang);
+                      onGenerateDub?.({
+                        targetLang: selectedLang,
+                        targetLabel: langObj?.label || selectedLang,
+                        voice: selectedVoice,
+                      });
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-black transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {isGenerating ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Generating...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" />
+                        + Generate Now
+                      </>
+                    )}
+                  </button>
+                )}
+
+                {onQueueBackgroundDub && (
+                  <button
+                    type="button"
+                    disabled={!canQueueBackground}
+                    onClick={() => {
+                      const langObj = DUB_LANGUAGES.find((l) => l.code === selectedLang);
+                      onQueueBackgroundDub({
+                        targetLang: selectedLang,
+                        targetLabel: langObj?.label || selectedLang,
+                        voice: selectedVoice,
+                      });
+                    }}
+                    title="Enqueue on Home Sidecar background cron so extra languages generate automatically when idle"
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-[11px] font-semibold text-sky-300 transition hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {isQueueingDub ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Queueing...
+                      </>
+                    ) : (
+                      <>
+                        <Clock className="h-3 w-3" />
+                        + Queue for Background Dub
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             )}
           </div>

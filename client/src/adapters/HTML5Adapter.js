@@ -6,6 +6,13 @@ import {
   saveMediaDub,
   formatResolutionLabel,
 } from '../storage/mediaDB';
+import {
+  getActiveFolderHandle,
+  readMediaFromFolder,
+  readDubFromFolder,
+  listFolderDubs,
+  saveDubToFolder,
+} from '../storage/folderStorage';
 import { isAudioItem } from '../utils/sourceDetector';
 import { getR2StreamUrl, downloadR2DubBlob } from '../utils/r2Client';
 
@@ -131,11 +138,29 @@ export class HTML5Adapter extends MediaAdapter {
       : [];
 
     let localDubs = [];
+    const rawSourceId = this.currentSource?.id || mediaId;
+    if (getActiveFolderHandle() && rawSourceId) {
+      try {
+        const folderDubs = await listFolderDubs(rawSourceId);
+        localDubs.push(...folderDubs);
+      } catch {
+        // ignore folder read issues
+      }
+    }
     if (mediaId) {
       try {
-        localDubs = await listMediaDubs(mediaId);
+        const idbDubs = await listMediaDubs(mediaId);
+        localDubs.push(...idbDubs);
       } catch {
-        localDubs = [];
+        // ignore
+      }
+    }
+    if (rawSourceId && rawSourceId !== mediaId) {
+      try {
+        const altDubs = await listMediaDubs(rawSourceId);
+        localDubs.push(...altDubs);
+      } catch {
+        // ignore
       }
     }
 
@@ -210,31 +235,56 @@ export class HTML5Adapter extends MediaAdapter {
       throw new Error('Selected dubbed audio track was not found.');
     }
 
-    // 1. Try local IndexedDB cache first (instant offline!)
+    // 1. Try linked Device Folder first, then local IndexedDB cache (instant offline!)
     let dubBlob = null;
     let dubUrl = null;
-    if (this.currentMediaId) {
+    const rawSourceId = this.currentSource?.id || this.currentMediaId;
+    if (getActiveFolderHandle() && rawSourceId) {
+      const folderDub = await readDubFromFolder(rawSourceId, track.id || track.lang).catch(
+        () => null
+      );
+      if (folderDub?.blob) {
+        dubBlob = folderDub.blob;
+      }
+    }
+    if (!dubBlob && this.currentMediaId) {
       const cached = await getMediaDub(this.currentMediaId, track.id).catch(() => null);
       if (cached?.blob) {
         dubBlob = cached.blob;
       }
     }
+    if (!dubBlob && rawSourceId && rawSourceId !== this.currentMediaId) {
+      const altCached = await getMediaDub(rawSourceId, track.id).catch(() => null);
+      if (altCached?.blob) {
+        dubBlob = altCached.blob;
+      }
+    }
 
-    // 2. If not cached locally, fetch from Cloudflare R2 via Presigned GET URL and cache into IndexedDB
+    // 2. If not cached locally, fetch from Cloudflare R2 via Presigned GET URL and cache locally (Device Folder or IndexedDB)
     if (!dubBlob && track.r2Key) {
       try {
         dubBlob = await downloadR2DubBlob({ r2Key: track.r2Key });
-        if (this.currentMediaId && dubBlob) {
-          await saveMediaDub(this.currentMediaId, {
-            id: track.id,
-            lang: track.lang,
-            label: track.label,
-            voice: track.voice,
-            r2Key: track.r2Key,
-            blob: dubBlob,
-            sizeBytes: dubBlob.size,
-            createdAt: track.createdAt,
-          }).catch(() => {});
+        if (dubBlob) {
+          let cachedToDisk = false;
+          if (getActiveFolderHandle() && rawSourceId) {
+            const savedFolder = await saveDubToFolder(rawSourceId, {
+              lang: track.lang,
+              blob: dubBlob,
+            }).catch(() => null);
+            cachedToDisk = Boolean(savedFolder);
+          }
+          if (!cachedToDisk && this.currentMediaId) {
+            await saveMediaDub(this.currentMediaId, {
+              id: track.id,
+              lang: track.lang,
+              label: track.label,
+              voice: track.voice,
+              r2Key: track.r2Key,
+              blob: dubBlob,
+              sizeBytes: dubBlob.size,
+              createdAt: track.createdAt,
+            }).catch(() => {});
+          }
           track.isLocalCached = true;
         }
       } catch {
@@ -346,10 +396,33 @@ export class HTML5Adapter extends MediaAdapter {
     let isAudio = isAudioItem(source);
     let storedSubtitles = [];
 
-    // Priority 1: Local IndexedDB Blob (0 R2 / network requests!)
-    if (source.localBlobId || (source.sourceType === 'local' && !source.r2Key)) {
+    // Priority 0: Linked Device Folder on disk ({videoId}.mp4 / .mp3 + {videoId}.{lang}.vtt)
+    if (getActiveFolderHandle() && (source.id || source.localBlobId)) {
       try {
-        const record = await getMediaFile(source.localBlobId || source.id);
+        const folderRecord = await readMediaFromFolder(source.id || source.localBlobId);
+        if (this.destroyed) return;
+        if (folderRecord && folderRecord.blob) {
+          if (folderRecord.mimeType && folderRecord.mimeType.toLowerCase().startsWith('audio/')) {
+            isAudio = true;
+          }
+          if (Array.isArray(folderRecord.subtitles) && folderRecord.subtitles.length > 0) {
+            storedSubtitles = folderRecord.subtitles;
+          }
+          this.objectUrl = URL.createObjectURL(folderRecord.blob);
+          srcUrl = this.objectUrl;
+        }
+      } catch {
+        // Fall through seamlessly to IndexedDB -> R2 -> direct URL
+      }
+    }
+
+    // Priority 1: Local IndexedDB Blob (0 R2 / network requests!)
+    if (!srcUrl && (source.localBlobId || (source.sourceType === 'local' && !source.r2Key))) {
+      const isFolderOnlyRef = String(source.localBlobId || '').startsWith('folder:');
+      try {
+        const record = isFolderOnlyRef
+          ? null
+          : await getMediaFile(source.localBlobId || source.id);
         if (this.destroyed) return;
 
         if (record && record.blob) {
@@ -364,7 +437,9 @@ export class HTML5Adapter extends MediaAdapter {
         } else if (!source.r2Key) {
           this.callbacks.onError({
             code: 'LOCAL_FILE_MISSING',
-            message: 'This local media file is no longer in offline storage. Re-import the file to play it.',
+            message: isFolderOnlyRef
+              ? 'Reconnect your Device Study Folder (top bar or Settings) to play this disk-saved lecture.'
+              : 'This local media file is no longer in offline storage. Re-import the file to play it.',
             recoverable: true,
           });
           return;
@@ -374,7 +449,7 @@ export class HTML5Adapter extends MediaAdapter {
           if (!this.destroyed) {
             this.callbacks.onError({
               code: 'LOCAL_DB_ERROR',
-              message: 'Failed to read local media from IndexedDB storage.',
+              message: 'Failed to read local media from offline storage.',
               recoverable: true,
             });
           }

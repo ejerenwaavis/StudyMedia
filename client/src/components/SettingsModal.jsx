@@ -15,6 +15,10 @@ import {
   ExternalLink,
   LogOut,
   User,
+  FolderOpen,
+  FolderCheck,
+  FolderX,
+  RefreshCw,
 } from 'lucide-react';
 import { getStorageEstimate } from '../storage/mediaDB';
 import {
@@ -47,6 +51,11 @@ export default function SettingsModal({
   sidecarApiKey = '',
   videoQuality = 'max',
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
+  folderStatus = null,
+  storagePersisted = false,
+  onLinkDeviceFolder,
+  onReconnectDeviceFolder,
+  onUnlinkDeviceFolder,
   onSave,
   onClearOfflineMedia,
   onSignOut,
@@ -290,6 +299,95 @@ export default function SettingsModal({
                   className="w-full accent-amber-500"
                 />
               </div>
+            )}
+          </div>
+
+          {/* Real Device Folder Storage (File System Access API + Auto-Binding) */}
+          <div className="rounded-xl border border-zinc-800 bg-obsidian-950 p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                Device Study Folder (Direct Disk Storage)
+              </span>
+              {folderStatus?.supported ? (
+                folderStatus.linked && folderStatus.permission === 'granted' ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-400 ring-1 ring-emerald-500/30">
+                    <FolderCheck className="h-3 w-3" />
+                    {folderStatus.folderName} • Active
+                  </span>
+                ) : folderStatus.linked ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-amber-500/30">
+                    {folderStatus.folderName} • Reconnect Needed
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-semibold text-zinc-400">
+                    Not Linked
+                  </span>
+                )
+              ) : (
+                <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                  {storagePersisted ? 'Protected IndexedDB Mode' : 'IndexedDB Fallback'}
+                </span>
+              )}
+            </div>
+
+            {folderStatus?.supported ? (
+              <>
+                <p className="text-[11px] leading-relaxed text-zinc-400">
+                  Saves downloads straight to a real folder on your device as{' '}
+                  <code className="text-zinc-200">{'{videoId}.mp4'}</code> (plus{' '}
+                  <code className="text-zinc-200">.vtt</code> &amp;{' '}
+                  <code className="text-zinc-200">.dub.{'{lang}'}.mp3</code>) and auto-binds
+                  matching files on startup without browser quota limits.
+                </p>
+                <p className="mt-1 text-[10px] text-amber-300/90">
+                  Tip: Select <strong>&ldquo;Allow on every visit&rdquo;</strong> when your browser
+                  prompts for folder access.
+                </p>
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {folderStatus.linked && folderStatus.permission !== 'granted' && (
+                    <button
+                      type="button"
+                      onClick={onReconnectDeviceFolder}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-black transition hover:bg-amber-400"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Reconnect &ldquo;{folderStatus.folderName}&rdquo;
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onLinkDeviceFolder}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition ${
+                      folderStatus.linked
+                        ? 'border border-zinc-700 bg-obsidian-800 text-zinc-200 hover:border-amber-500/50 hover:text-white'
+                        : 'bg-emerald-500 font-bold text-black hover:bg-emerald-400'
+                    }`}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {folderStatus.linked ? 'Change Folder' : 'Link Device Folder'}
+                  </button>
+
+                  {folderStatus.linked && (
+                    <button
+                      type="button"
+                      onClick={onUnlinkDeviceFolder}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-400 transition hover:bg-red-500/20"
+                    >
+                      <FolderX className="h-3.5 w-3.5" />
+                      Unlink Folder
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="text-[11px] leading-relaxed text-zinc-400">
+                Direct folder picker is unavailable in this browser (Safari/iOS or Firefox). Offline
+                lectures and AI dubs automatically use persistent IndexedDB storage
+                {storagePersisted ? ' (eviction protection active).' : '.'}
+              </p>
             )}
           </div>
 
@@ -544,7 +642,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v3.8 • Dec 13
+              StudyMedia v3.9 • Dec 13
             </span>
             <div className="flex items-center gap-2">
               <button

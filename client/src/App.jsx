@@ -28,6 +28,8 @@ import {
   HardDrive,
   RefreshCw,
   ListPlus,
+  FolderOpen,
+  FolderCheck,
 } from 'lucide-react';
 import VideoPlayer from './components/VideoPlayer';
 import QueuePanel from './components/QueuePanel';
@@ -71,8 +73,26 @@ import {
   getTotalStoredBytes,
 } from './storage/mediaDB';
 import {
+  isFolderStorageSupported,
+  requestPersistentStorage,
+  getStoredFolderStatus,
+  pickAndLinkDeviceFolder,
+  reconnectDeviceFolder,
+  unlinkDeviceFolder,
+  getActiveFolderHandle,
+  saveMediaToFolder,
+  readMediaFromFolder,
+  saveDubToFolder,
+  deleteMediaFromFolder,
+  scanFolderInventory,
+  toSafeFileStem,
+} from './storage/folderStorage';
+import {
   extractViaSidecar,
   generateDubViaSidecar,
+  enqueueDubViaSidecar,
+  fetchDubQueueStatus,
+  downloadQueuedDubViaSidecar,
   loadSidecarConfig,
   saveSidecarConfig,
   loadPreferredQuality,
@@ -467,6 +487,15 @@ export default function App() {
   const [switchingAudioTrackId, setSwitchingAudioTrackId] = useState(null);
   const [dubProgress, setDubProgress] = useState(null); // null | { itemId, phase, percent }
   const [dubError, setDubError] = useState(null); // null | { itemId, message }
+  const [queuedDubs, setQueuedDubs] = useState([]);
+  const [isQueueingDub, setIsQueueingDub] = useState(false);
+  const [folderStatus, setFolderStatus] = useState(() => ({
+    supported: isFolderStorageSupported(),
+    linked: false,
+    folderName: null,
+    permission: isFolderStorageSupported() ? 'none' : 'unsupported',
+  }));
+  const [storagePersisted, setStoragePersisted] = useState(false);
   const [fallbackConverterUrl, setFallbackConverterUrl] = useState(
     initialSidecar.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL
   );
@@ -515,6 +544,7 @@ export default function App() {
   const cleanedUpCompletedIdsRef = useRef(new Set());
   const pendingCleanupItemIdRef = useRef(null);
   const autoSyncTriggeredRef = useRef(false);
+  const importedQueuedDubIdsRef = useRef(new Set());
 
   const wakeLock = useWakeLock(true);
   const isOnline = useOnlineStatus();
@@ -666,6 +696,201 @@ export default function App() {
     savePreferredQuality(videoQuality);
   }, [videoQuality]);
 
+  // Auto-bind any matching {videoId}.{mp4|mp3} (+ .vtt / .dub.{lang}.mp3) files in the linked Device Study Folder
+  const bindFolderFilesToPlaylists = useCallback(async (handleOverride = null) => {
+    const dir = handleOverride || getActiveFolderHandle();
+    if (!dir) return 0;
+
+    const inventory = await scanFolderInventory(dir);
+    if (!inventory || inventory.size === 0) return 0;
+
+    let boundCount = 0;
+    const applyBindingToItem = (item) => {
+      if (!item || String(item.id).startsWith('playlist:')) return item;
+      const stem = toSafeFileStem(item.id || item.videoId);
+      const entry = inventory.get(stem);
+      if (!entry) return item;
+
+      let nextDubs = Array.isArray(item.dubs) ? item.dubs : [];
+      if (Array.isArray(entry.dubs) && entry.dubs.length > 0) {
+        const existingLangs = new Set(
+          nextDubs.map((d) => String(d?.lang || '').toLowerCase().split('-')[0])
+        );
+        const addedDubs = entry.dubs
+          .filter((lang) => !existingLangs.has(lang))
+          .map((lang) => ({
+            id: `dub:${lang}:folder`,
+            lang,
+            label: lang.toUpperCase(),
+            voice: '',
+            r2Key: null,
+            sizeBytes: 0,
+            createdAt: new Date().toISOString(),
+          }));
+        if (addedDubs.length > 0) {
+          nextDubs = [...nextDubs, ...addedDubs];
+        }
+      }
+
+      if (!entry.hasMedia) {
+        return nextDubs !== item.dubs ? { ...item, dubs: nextDubs } : item;
+      }
+
+      const targetBlobId = `folder:${stem}`;
+      if (
+        item.isOfflineReady &&
+        item.localBlobId === targetBlobId &&
+        nextDubs === item.dubs
+      ) {
+        return item;
+      }
+
+      boundCount += 1;
+      return {
+        ...item,
+        sourceType: 'local',
+        localBlobId: targetBlobId,
+        storageBackend: 'folder',
+        isOfflineReady: true,
+        mimeType: entry.mimeType || item.mimeType || 'video/mp4',
+        sizeBytes: entry.sizeBytes || item.sizeBytes || null,
+        hasSubtitles: entry.subtitles.length > 0 || Boolean(item.hasSubtitles),
+        dubs: nextDubs,
+        downloadError: null,
+      };
+    };
+
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        let changed = false;
+        const nextItems = (pl.items || []).map((item) => {
+          const updated = applyBindingToItem(item);
+          if (updated !== item) changed = true;
+          return updated;
+        });
+        return changed ? { ...pl, items: nextItems } : pl;
+      })
+    );
+
+    setHistoryItems((prev) =>
+      prev.map((item) => applyBindingToItem(item))
+    );
+
+    return boundCount;
+  }, []);
+
+  // Startup: request persistent IndexedDB storage (Safari/iOS/Firefox protection) + auto-connect Device Folder
+  useEffect(() => {
+    let cancelled = false;
+    requestPersistentStorage().then((res) => {
+      if (!cancelled) setStoragePersisted(Boolean(res?.persisted));
+    });
+
+    getStoredFolderStatus().then(async (status) => {
+      if (cancelled) return;
+      setFolderStatus({
+        supported: status.supported,
+        linked: status.linked,
+        folderName: status.folderName,
+        permission: status.permission,
+      });
+      if (status.permission === 'granted' && status.handle) {
+        await bindFolderFilesToPlaylists(status.handle);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bindFolderFilesToPlaylists]);
+
+  const handleLinkDeviceFolder = useCallback(async () => {
+    try {
+      const status = await pickAndLinkDeviceFolder();
+      setFolderStatus({
+        supported: status.supported,
+        linked: status.linked,
+        folderName: status.folderName,
+        permission: status.permission,
+      });
+      if (status.permission === 'granted' && status.handle) {
+        const bound = await bindFolderFilesToPlaylists(status.handle);
+        showNotice(
+          bound > 0
+            ? `Linked "${status.folderName}" — auto-bound ${bound} offline lecture${
+                bound === 1 ? '' : 's'
+              }!`
+            : `Linked Study Folder "${status.folderName}" — downloads now save directly to disk!`,
+          'success'
+        );
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        showNotice(err?.message || 'Could not link Device Folder.', 'error');
+      }
+    }
+  }, [bindFolderFilesToPlaylists, showNotice]);
+
+  const handleReconnectDeviceFolder = useCallback(async () => {
+    try {
+      const status = await reconnectDeviceFolder();
+      setFolderStatus({
+        supported: status.supported,
+        linked: status.linked,
+        folderName: status.folderName,
+        permission: status.permission,
+      });
+      if (status.permission === 'granted' && status.handle) {
+        const bound = await bindFolderFilesToPlaylists(status.handle);
+        showNotice(
+          bound > 0
+            ? `Reconnected "${status.folderName}" (${bound} offline lecture${
+                bound === 1 ? '' : 's'
+              } ready)!`
+            : `Reconnected Study Folder "${status.folderName}"!`,
+          'success'
+        );
+      } else {
+        showNotice('Folder write permission was not granted.', 'info');
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        showNotice(err?.message || 'Could not reconnect Device Folder.', 'error');
+      }
+    }
+  }, [bindFolderFilesToPlaylists, showNotice]);
+
+  const handleUnlinkDeviceFolder = useCallback(async () => {
+    await unlinkDeviceFolder();
+    setFolderStatus({
+      supported: isFolderStorageSupported(),
+      linked: false,
+      folderName: null,
+      permission: 'none',
+    });
+
+    const detachFolderItems = (list) =>
+      (list || []).map((i) => {
+        if (!String(i?.localBlobId || '').startsWith('folder:')) return i;
+        const fallbackType = i.r2Key
+          ? 'r2'
+          : i.sourceUrl
+          ? detectSourceFromUrl(i.sourceUrl)?.sourceType || 'youtube'
+          : 'youtube';
+        return {
+          ...i,
+          sourceType: fallbackType,
+          localBlobId: null,
+          storageBackend: null,
+          isOfflineReady: false,
+        };
+      });
+
+    setPlaylists((prev) => prev.map((pl) => ({ ...pl, items: detachFolderItems(pl.items) })));
+    setHistoryItems((prev) => detachFolderItems(prev));
+    showNotice('Unlinked Device Folder (your files on disk were kept untouched).', 'info');
+  }, [showNotice]);
+
   // Listen for PWA install prompt
   useEffect(() => {
     const handler = (e) => {
@@ -807,6 +1032,11 @@ export default function App() {
           if (pendingPush) {
             pushPlaylistsToServer(pendingPush);
           }
+          if (getActiveFolderHandle()) {
+            setTimeout(() => {
+              bindFolderFilesToPlaylists().catch(() => {});
+            }, 100);
+          }
         }
 
         if (Array.isArray(data?.items) && data.items.length > 0) {
@@ -936,7 +1166,11 @@ export default function App() {
     async (item) => {
       if (!item || !item.isOfflineReady || !item.localBlobId || item.pinnedOffline) return false;
       const blobId = item.localBlobId;
-      await deleteMediaFile(blobId).catch(() => {});
+      if (String(blobId).startsWith('folder:')) {
+        await deleteMediaFromFolder(item.id).catch(() => {});
+      } else {
+        await deleteMediaFile(blobId).catch(() => {});
+      }
 
       const fallbackSourceType = item.r2Key
         ? 'r2'
@@ -948,6 +1182,7 @@ export default function App() {
         ...i,
         sourceType: fallbackSourceType,
         localBlobId: null,
+        storageBackend: null,
         isOfflineReady: false,
         sizeBytes: item.r2Key ? i.sizeBytes : null,
       }));
@@ -1435,44 +1670,65 @@ export default function App() {
     };
   }, [handleImportLocalFiles, activeItemId]);
 
-  // Upgrade an existing item (e.g. Error 101/150 restricted video) to a local IndexedDB copy
+  // Upgrade an existing item to a local Device Folder file (if linked) or IndexedDB copy
   const handleReplaceWithLocalFile = useCallback(
     async (targetItem, file, subtitles = [], resolutionHint = null, titleHint = null) => {
       if (!targetItem || !file) return;
       setLocalImportProgress({ current: 1, total: 1, fileName: file.name });
       try {
         const info = await extractMediaInfo(file, 5);
-        const blobId = `local-upgrade:${targetItem.id}:${Date.now()}`;
-
-        if (targetItem.localBlobId) {
-          await deleteMediaFile(targetItem.localBlobId).catch(() => {});
-        }
-
         const cleanSubs = Array.isArray(subtitles) ? subtitles : [];
         const resolvedRes = resolutionHint || info.resolution || null;
+        const resolvedMime = file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4');
         const hasPlaceholderTitle =
           !targetItem.title || /^Lecture \(|^Loading /i.test(String(targetItem.title).trim());
         const resolvedTitle =
           titleHint && hasPlaceholderTitle ? titleHint : targetItem.title;
 
-        await saveMediaFile({
-          id: blobId,
-          fileName: file.name,
-          mimeType: file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4'),
-          sizeBytes: file.size,
-          blob: file,
-          thumbnailDataUrl: targetItem.thumbnail || info.thumbnailDataUrl || null,
-          duration: info.duration > 0 ? info.duration : targetItem.duration || 0,
-          subtitles: cleanSubs,
-        });
+        let blobId = `local-upgrade:${targetItem.id}:${Date.now()}`;
+        let storageBackend = 'idb';
+
+        // Prefer writing directly to the linked Device Study Folder ({videoId}.mp4/.mp3 + .vtt)
+        if (getActiveFolderHandle()) {
+          try {
+            const savedFolder = await saveMediaToFolder(targetItem.id, {
+              blob: file,
+              mimeType: resolvedMime,
+              ext: info.isAudio ? 'mp3' : 'mp4',
+              subtitles: cleanSubs,
+            });
+            blobId = savedFolder.localBlobId;
+            storageBackend = 'folder';
+          } catch {
+            storageBackend = 'idb';
+          }
+        }
+
+        if (targetItem.localBlobId && !String(targetItem.localBlobId).startsWith('folder:')) {
+          await deleteMediaFile(targetItem.localBlobId).catch(() => {});
+        }
+
+        if (storageBackend === 'idb') {
+          await saveMediaFile({
+            id: blobId,
+            fileName: file.name,
+            mimeType: resolvedMime,
+            sizeBytes: file.size,
+            blob: file,
+            thumbnailDataUrl: targetItem.thumbnail || info.thumbnailDataUrl || null,
+            duration: info.duration > 0 ? info.duration : targetItem.duration || 0,
+            subtitles: cleanSubs,
+          });
+        }
 
         updateItemAcrossAll(targetItem.id, (i) => ({
           ...i,
           ...(resolvedTitle ? { title: resolvedTitle } : {}),
           sourceType: 'local',
           localBlobId: blobId,
+          storageBackend,
           isOfflineReady: true,
-          mimeType: file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4'),
+          mimeType: resolvedMime,
           sizeBytes: file.size,
           resolution: resolvedRes,
           thumbnail: i.thumbnail || info.thumbnailDataUrl || null,
@@ -1491,11 +1747,15 @@ export default function App() {
 
         setActiveItemId(targetItem.id);
         showNotice(
-          cleanSubs.length > 0
-            ? `Upgraded "${targetItem.title}" offline with ${cleanSubs.length} caption track${
-                cleanSubs.length === 1 ? '' : 's'
+          storageBackend === 'folder'
+            ? `Saved "${resolvedTitle || targetItem.title}" directly to your Study Folder${
+                cleanSubs.length > 0 ? ` (+ ${cleanSubs.length} CC)` : ''
               }!`
-            : `Upgraded "${targetItem.title}" to Offline Ready local playback!`,
+            : cleanSubs.length > 0
+            ? `Upgraded "${resolvedTitle || targetItem.title}" offline with ${
+                cleanSubs.length
+              } caption track${cleanSubs.length === 1 ? '' : 's'}!`
+            : `Upgraded "${resolvedTitle || targetItem.title}" to Offline Ready local playback!`,
           'success'
         );
       } catch (err) {
@@ -1611,6 +1871,7 @@ export default function App() {
         items: playlist.items,
         format,
         quality: effectiveQuality,
+        primarySubLang: preferredCaptionLang || 'en',
         sidecarUrl,
         sidecarApiKey,
         onPreflightFailed: (message) => {
@@ -1636,7 +1897,12 @@ export default function App() {
         },
       });
 
-      if (!result?.started) return;
+      if (!result?.started) {
+        if (result?.reason === 'nothing_to_download') {
+          showNotice('All lectures in this playlist are already Offline Ready!', 'success');
+        }
+        return;
+      }
 
       if (result.cancelled) {
         showNotice(
@@ -1659,7 +1925,14 @@ export default function App() {
         );
       }
     },
-    [sidecarUrl, sidecarApiKey, videoQuality, showNotice, updateItemAcrossAll]
+    [
+      sidecarUrl,
+      sidecarApiKey,
+      videoQuality,
+      preferredCaptionLang,
+      showNotice,
+      updateItemAcrossAll,
+    ]
   );
 
   const handleTogglePausePlaylistDownload = useCallback(() => {
@@ -1798,6 +2071,11 @@ export default function App() {
 
         if (newlyAdded.length > 0) {
           upsertHistoryItems(newlyAdded);
+          if (getActiveFolderHandle()) {
+            setTimeout(() => {
+              bindFolderFilesToPlaylists().catch(() => {});
+            }, 50);
+          }
           showNotice(
             `Added ${newlyAdded.length} new episode${newlyAdded.length === 1 ? '' : 's'} to "${currentPl.name}"`,
             'success'
@@ -1984,6 +2262,11 @@ export default function App() {
           }
 
           upsertHistoryItems(playlistItems);
+          if (getActiveFolderHandle()) {
+            setTimeout(() => {
+              bindFolderFilesToPlaylists().catch(() => {});
+            }, 50);
+          }
 
           const startVideoId =
             detected.youtubeVideoId &&
@@ -2201,15 +2484,21 @@ export default function App() {
     }
   };
 
-  // Export a locally cached IndexedDB Blob straight into the device's Downloads / Recent Files folder
+  // Export a locally cached Device Folder or IndexedDB Blob straight into Downloads / Recent Files
   const handleExportLocalToDownloads = useCallback(
     async (item) => {
       const blobId = item?.localBlobId || (item?.sourceType === 'local' ? item.id : null);
       if (!blobId) return;
       try {
-        const record = await getMediaFile(blobId);
+        let record = null;
+        if (getActiveFolderHandle()) {
+          record = await readMediaFromFolder(item.id || blobId).catch(() => null);
+        }
         if (!record || !record.blob) {
-          showNotice('Offline media file not found in browser storage.', 'error');
+          record = await getMediaFile(blobId);
+        }
+        if (!record || !record.blob) {
+          showNotice('Offline media file not found in Device Folder or browser storage.', 'error');
           return;
         }
         const isAudio = (record.mimeType || item.mimeType || '').toLowerCase().startsWith('audio/');
@@ -2239,10 +2528,12 @@ export default function App() {
     [showNotice]
   );
 
-  // Delete ONLY the IndexedDB blob for an offline item to free phone storage
+  // Delete ONLY the local offline copy (Device Folder or IndexedDB blob) to free device storage
   const handleDeleteLocalFile = async (item) => {
     const blobId = item.localBlobId || (item.sourceType === 'local' ? item.id : null);
-    if (blobId) {
+    if (String(blobId || '').startsWith('folder:')) {
+      await deleteMediaFromFolder(item.id).catch(() => {});
+    } else if (blobId) {
       await deleteMediaFile(blobId).catch(() => {});
     }
 
@@ -2251,6 +2542,7 @@ export default function App() {
         ...i,
         sourceType: 'r2',
         localBlobId: null,
+        storageBackend: null,
         isOfflineReady: false,
       }));
       showNotice(`Deleted local copy of "${item.title}" — still available in Cloud Vault.`, 'info');
@@ -2260,6 +2552,7 @@ export default function App() {
         ...i,
         sourceType: detected?.sourceType || 'youtube',
         localBlobId: null,
+        storageBackend: null,
         isOfflineReady: false,
         sizeBytes: null,
       }));
@@ -2492,7 +2785,13 @@ export default function App() {
       setDubProgress({ itemId, phase: 'Loading captions...', percent: 2 });
 
       try {
-        const record = await getMediaFile(mediaId);
+        let record = null;
+        if (getActiveFolderHandle()) {
+          record = await readMediaFromFolder(itemId).catch(() => null);
+        }
+        if (!record || !Array.isArray(record.subtitles) || record.subtitles.length === 0) {
+          record = await getMediaFile(mediaId);
+        }
         const storedSubs = Array.isArray(record?.subtitles) ? record.subtitles : [];
         if (storedSubs.length === 0) {
           throw new Error(
@@ -2536,17 +2835,26 @@ export default function App() {
         const createdAt = new Date().toISOString();
         const label = targetLabel || tgtBase.toUpperCase();
 
-        // 1. Cache immediately in local IndexedDB for instant offline playback
-        await saveMediaDub(mediaId, {
-          id: dubId,
-          lang: tgtBase,
-          label,
-          voice,
-          r2Key: null,
-          blob,
-          sizeBytes,
-          createdAt,
-        });
+        // 1. Save immediately to linked Device Folder ({videoId}.dub.{lang}.mp3) or IndexedDB
+        let savedToFolder = false;
+        if (getActiveFolderHandle()) {
+          const folderDub = await saveDubToFolder(itemId, { lang: tgtBase, blob }).catch(
+            () => null
+          );
+          savedToFolder = Boolean(folderDub);
+        }
+        if (!savedToFolder) {
+          await saveMediaDub(mediaId, {
+            id: dubId,
+            lang: tgtBase,
+            label,
+            voice,
+            r2Key: null,
+            blob,
+            sizeBytes,
+            createdAt,
+          });
+        }
 
         // 2. Automatic Cloudflare R2 Cloud Backup (when online, authenticated & R2 configured)
         let r2Key = null;
@@ -2566,16 +2874,18 @@ export default function App() {
               },
             });
             r2Key = uploaded.r2Key;
-            await saveMediaDub(mediaId, {
-              id: dubId,
-              lang: tgtBase,
-              label,
-              voice,
-              r2Key,
-              blob,
-              sizeBytes,
-              createdAt,
-            });
+            if (!savedToFolder) {
+              await saveMediaDub(mediaId, {
+                id: dubId,
+                lang: tgtBase,
+                label,
+                voice,
+                r2Key,
+                blob,
+                sizeBytes,
+                createdAt,
+              });
+            }
           } catch (uploadErr) {
             // Keep local offline dub working even if cloud backup fails
             showNotice(
@@ -2637,6 +2947,241 @@ export default function App() {
       showNotice,
     ]
   );
+
+  // Enqueue extra language(s) into Home Sidecar's sequential background dubbing cron worker
+  const handleQueueBackgroundDub = useCallback(
+    async ({ targetLang, targetLabel, voice }) => {
+      if (!activeItem) return;
+      if (!sidecarConfigured) {
+        showNotice('Configure your Home Sidecar in Settings first.', 'error');
+        return;
+      }
+
+      const itemId = activeItem.id;
+      const mediaId = activeItem.localBlobId || activeItem.id;
+      const tgtBase = String(targetLang || 'es').toLowerCase().split('-')[0];
+      const label = targetLabel || tgtBase.toUpperCase();
+
+      setIsQueueingDub(true);
+      setDubError((prev) => (prev?.itemId === itemId ? null : prev));
+
+      try {
+        let record = null;
+        if (getActiveFolderHandle()) {
+          record = await readMediaFromFolder(itemId).catch(() => null);
+        }
+        if (!record || !Array.isArray(record.subtitles) || record.subtitles.length === 0) {
+          record = await getMediaFile(mediaId).catch(() => null);
+        }
+
+        const storedSubs = Array.isArray(record?.subtitles) ? record.subtitles : [];
+        let chosenVtt = '';
+        let sourceLang = 'en';
+        if (storedSubs.length > 0) {
+          const matchingTarget = storedSubs.find(
+            (s) => String(s.lang || '').toLowerCase().split('-')[0] === tgtBase
+          );
+          const englishSub = storedSubs.find((s) =>
+            String(s.lang || '').toLowerCase().startsWith('en')
+          );
+          const chosen = matchingTarget || englishSub || storedSubs[0];
+          chosenVtt = chosen?.vtt || '';
+          sourceLang = matchingTarget ? tgtBase : chosen?.lang || 'en';
+        }
+
+        const externalUrl = getExternalUrl(activeItem) || '';
+        if (!chosenVtt && !externalUrl) {
+          throw new Error(
+            'No offline captions or YouTube URL available to queue background AI dubbing.'
+          );
+        }
+
+        const totalDurationSec =
+          Number(duration) || Number(activeItem.duration) || Number(record?.duration) || 0;
+
+        const resp = await enqueueDubViaSidecar({
+          baseUrl: sidecarUrl,
+          apiKey: sidecarApiKey,
+          videoId: itemId,
+          title: activeItem.title || '',
+          url: externalUrl,
+          playlistId: activePlaylist.id,
+          sourceLang,
+          targetLang: tgtBase,
+          targetLabel: label,
+          voice,
+          totalDurationSec,
+          vtt: chosenVtt,
+          apiBaseUrl: typeof window !== 'undefined' ? window.location.origin : '',
+          authToken: isOnline && r2Configured && auth?.token ? auth.token : '',
+        });
+
+        if (resp?.item) {
+          setQueuedDubs((prev) => {
+            const others = prev.filter((q) => q.queueId !== resp.item.queueId);
+            return [...others, resp.item];
+          });
+        }
+
+        showNotice(
+          resp?.deduplicated
+            ? `${label} dub is already queued on Home Sidecar (#${resp.position || 1}).`
+            : `Queued ${label} AI Dub (#${resp?.position || 1}) — Home Sidecar will generate it in the background!`,
+          'info'
+        );
+      } catch (err) {
+        const msg = err?.message || 'Failed to queue background AI dub.';
+        setDubError({ itemId, message: msg });
+        showNotice(msg, 'error');
+      } finally {
+        setIsQueueingDub(false);
+      }
+    },
+    [
+      activeItem,
+      activePlaylist.id,
+      duration,
+      sidecarConfigured,
+      sidecarUrl,
+      sidecarApiKey,
+      isOnline,
+      r2Configured,
+      auth?.token,
+      showNotice,
+    ]
+  );
+
+  // Poll Home Sidecar background dub queue for the active lecture & auto-import completed MP3 dubs
+  useEffect(() => {
+    const itemId = activeItem?.id;
+    if (!itemId || !sidecarConfigured) {
+      setQueuedDubs([]);
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer = null;
+
+    const checkBackgroundDubs = async () => {
+      const status = await fetchDubQueueStatus({
+        baseUrl: sidecarUrl,
+        apiKey: sidecarApiKey,
+        videoId: itemId,
+      });
+      if (cancelled) return;
+
+      const items = Array.isArray(status?.items) ? status.items : [];
+      setQueuedDubs(items);
+
+      // Auto-import any newly finished background dub onto this device (Device Folder or IndexedDB)
+      for (const entry of items) {
+        if (
+          !entry ||
+          entry.state !== 'ready' ||
+          !entry.hasLocalMp3 ||
+          importedQueuedDubIdsRef.current.has(entry.queueId)
+        ) {
+          continue;
+        }
+        const dubId = entry.dubId || `dub:${entry.targetLang}:${entry.voice || 'default'}`;
+        const alreadyOnTrackList = activeAudioTracks.some(
+          (t) => (t.id === dubId || t.lang === entry.targetLang) && t.isLocalCached
+        );
+        if (alreadyOnTrackList) {
+          importedQueuedDubIdsRef.current.add(entry.queueId);
+          continue;
+        }
+
+        importedQueuedDubIdsRef.current.add(entry.queueId);
+        try {
+          const { blob, sizeBytes } = await downloadQueuedDubViaSidecar({
+            baseUrl: sidecarUrl,
+            apiKey: sidecarApiKey,
+            queueId: entry.queueId,
+          });
+          if (cancelled) return;
+
+          const mediaId = activeItem?.localBlobId || itemId;
+          const createdAt = entry.completedAt
+            ? new Date(entry.completedAt).toISOString()
+            : new Date().toISOString();
+
+          let savedToFolder = false;
+          if (getActiveFolderHandle()) {
+            const fRes = await saveDubToFolder(itemId, {
+              lang: entry.targetLang,
+              blob,
+            }).catch(() => null);
+            savedToFolder = Boolean(fRes);
+          }
+          if (!savedToFolder) {
+            await saveMediaDub(mediaId, {
+              id: dubId,
+              lang: entry.targetLang,
+              label: entry.targetLabel || entry.targetLang.toUpperCase(),
+              voice: entry.voice || '',
+              r2Key: entry.r2Key || null,
+              blob,
+              sizeBytes,
+              createdAt,
+            });
+          }
+
+          const dubMeta = {
+            id: dubId,
+            lang: entry.targetLang,
+            label: entry.targetLabel || entry.targetLang.toUpperCase(),
+            voice: entry.voice || '',
+            r2Key: entry.r2Key || null,
+            sizeBytes,
+            createdAt,
+          };
+
+          updateItemAcrossAll(itemId, (item) => ({
+            ...item,
+            dubs: [
+              ...(Array.isArray(item.dubs) ? item.dubs.filter((d) => d.id !== dubId) : []),
+              dubMeta,
+            ],
+          }));
+
+          await playerRef.current?.refreshAudioTracks?.([
+            ...(Array.isArray(activeItem?.dubs)
+              ? activeItem.dubs.filter((d) => d.id !== dubId)
+              : []),
+            dubMeta,
+          ]);
+          showNotice(
+            `Background ${dubMeta.label} AI Dub is ready for offline playback!`,
+            'success'
+          );
+        } catch {
+          importedQueuedDubIdsRef.current.delete(entry.queueId);
+        }
+      }
+
+      const hasPending = items.some((q) => q.state === 'queued' || q.state === 'running');
+      if (hasPending && !cancelled) {
+        pollTimer = setTimeout(checkBackgroundDubs, 8000);
+      }
+    };
+
+    checkBackgroundDubs();
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [
+    activeItem?.id,
+    activeItem?.localBlobId,
+    activeItem?.dubs,
+    activeAudioTracks,
+    sidecarConfigured,
+    sidecarUrl,
+    sidecarApiKey,
+    updateItemAcrossAll,
+    showNotice,
+  ]);
 
   const handleCycleInterval = () => {
     const idx = INTERVAL_PRESETS.indexOf(seekInterval);
@@ -2710,6 +3255,8 @@ export default function App() {
     batchDownload,
     batchErrors,
     syncingPlaylistIds,
+    folderStatus,
+    onReconnectDeviceFolder: handleReconnectDeviceFolder,
     onSelectPlaylist: handleSelectPlaylist,
     onCreatePlaylist: handleCreatePlaylist,
     onRenamePlaylist: handleRenamePlaylist,
@@ -2842,6 +3389,30 @@ export default function App() {
 
           {/* Status & Action Pills */}
           <div className="flex items-center gap-2">
+            {/* 1-Tap Reconnect Study Folder Pill (when folder is linked & permission is 'prompt') */}
+            {folderStatus?.linked && folderStatus?.permission !== 'granted' && (
+              <button
+                type="button"
+                onClick={handleReconnectDeviceFolder}
+                title={`1-tap reconnect to your linked Study Folder (${folderStatus.folderName})`}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-300 transition hover:bg-amber-500/25"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                <span>Reconnect Study Folder</span>
+              </button>
+            )}
+            {folderStatus?.linked && folderStatus?.permission === 'granted' && (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                title={`Direct Disk Storage active: ${folderStatus.folderName}`}
+                className="hidden items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-400 sm:flex"
+              >
+                <FolderCheck className="h-3.5 w-3.5" />
+                <span className="max-w-[110px] truncate">{folderStatus.folderName}</span>
+              </button>
+            )}
+
             {/* Conditional Session Lock Indicator */}
             <div
               title={
@@ -3060,6 +3631,8 @@ export default function App() {
                   extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
                   dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
                   dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                  queuedDubs={queuedDubs}
+                  isQueueingDub={isQueueingDub}
                   switchingAudioTrackId={switchingAudioTrackId}
                   hasPrevTrack={hasPrevTrack}
                   hasNextTrack={hasNextTrack}
@@ -3075,6 +3648,7 @@ export default function App() {
                   onMediaMeta={handleMediaMeta}
                   onSelectAudioTrack={handleSelectAudioTrack}
                   onGenerateDub={handleGenerateDub}
+                  onQueueBackgroundDub={handleQueueBackgroundDub}
                   onTimeUpdate={(cur, dur) => {
                     setCurrentTime(cur);
                     if (dur > 0) setDuration(dur);
@@ -3122,6 +3696,8 @@ export default function App() {
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
                     dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
                     dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                    queuedDubs={queuedDubs}
+                    isQueueingDub={isQueueingDub}
                     switchingAudioTrackId={switchingAudioTrackId}
                     hasPrevTrack={hasPrevTrack}
                     hasNextTrack={hasNextTrack}
@@ -3137,6 +3713,7 @@ export default function App() {
                     onMediaMeta={handleMediaMeta}
                     onSelectAudioTrack={handleSelectAudioTrack}
                     onGenerateDub={handleGenerateDub}
+                    onQueueBackgroundDub={handleQueueBackgroundDub}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);
@@ -3278,6 +3855,7 @@ export default function App() {
                       tracks={activeAudioTracks}
                       activeTrackId={activeAudioTrackId}
                       hasCaptions={activeSubtitleTracks.length > 0}
+                      hasYouTubeUrl={Boolean(getExternalUrl(activeItem))}
                       supportsDualAudio={Boolean(
                         activeItem &&
                           ((activeItem.isOfflineReady && activeItem.localBlobId) ||
@@ -3291,11 +3869,14 @@ export default function App() {
                       sidecarApiKey={sidecarApiKey}
                       dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
                       dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                      queuedDubs={queuedDubs}
+                      isQueueingDub={isQueueingDub}
                       switchingTrackId={switchingAudioTrackId}
                       variant="study"
                       align="right"
                       onSelectTrack={handleSelectAudioTrack}
                       onGenerateDub={handleGenerateDub}
+                      onQueueBackgroundDub={handleQueueBackgroundDub}
                     />
 
                     <SpeedPopover
@@ -3379,6 +3960,8 @@ export default function App() {
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
                     dubProgress={dubProgress?.itemId === activeItem?.id ? dubProgress : null}
                     dubError={dubError?.itemId === activeItem?.id ? dubError.message : null}
+                    queuedDubs={queuedDubs}
+                    isQueueingDub={isQueueingDub}
                     switchingAudioTrackId={switchingAudioTrackId}
                     hasPrevTrack={hasPrevTrack}
                     hasNextTrack={hasNextTrack}
@@ -3394,6 +3977,7 @@ export default function App() {
                     onMediaMeta={handleMediaMeta}
                     onSelectAudioTrack={handleSelectAudioTrack}
                     onGenerateDub={handleGenerateDub}
+                    onQueueBackgroundDub={handleQueueBackgroundDub}
                     onTimeUpdate={(cur, dur) => {
                       setCurrentTime(cur);
                       if (dur > 0) setDuration(dur);
@@ -3461,6 +4045,11 @@ export default function App() {
         sidecarApiKey={sidecarApiKey}
         videoQuality={videoQuality}
         fallbackConverterUrl={fallbackConverterUrl}
+        folderStatus={folderStatus}
+        storagePersisted={storagePersisted}
+        onLinkDeviceFolder={handleLinkDeviceFolder}
+        onReconnectDeviceFolder={handleReconnectDeviceFolder}
+        onUnlinkDeviceFolder={handleUnlinkDeviceFolder}
         onClearOfflineMedia={handleClearOfflineMedia}
         onSignOut={handleSignOut}
         onSave={(next) => {

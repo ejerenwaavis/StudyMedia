@@ -83,9 +83,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// Allow up to 4MB JSON payloads on /dub/start for 2-hour WebVTT transcripts; 16kb elsewhere
+// Allow up to 4MB JSON payloads on /dub/* for 2-hour WebVTT transcripts; 16kb elsewhere
 app.use((req, res, next) => {
-  const limit = req.path === '/dub/start' ? '4mb' : '16kb';
+  const limit = req.path.startsWith('/dub/') ? '4mb' : '16kb';
   return express.json({ limit })(req, res, next);
 });
 app.use(
@@ -378,7 +378,16 @@ function normalizeQuality(raw) {
   return 'max';
 }
 
-function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = true, titleFile = '') {
+function buildYtDlpArgs(
+  url,
+  format,
+  quality,
+  outTemplate,
+  includeSubtitles = true,
+  titleFile = '',
+  primarySubLangOnly = false,
+  primarySubLang = 'en'
+) {
   const isAudio = format === 'mp3';
   const safeQuality = normalizeQuality(quality);
 
@@ -418,12 +427,22 @@ function buildYtDlpArgs(url, format, quality, outTemplate, includeSubtitles = tr
       ? 'bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]'
       : 'bv*+ba[ext=m4a]/bv*+ba/b';
 
+  const basePrimary =
+    String(primarySubLang || 'en')
+      .toLowerCase()
+      .trim()
+      .split('-')[0]
+      .replace(/[^a-z]/g, '') || 'en';
+  const subLangPattern = primarySubLangOnly
+    ? `${basePrimary},${basePrimary}-orig`
+    : 'en,en-US,en-GB,en-orig,es,es-419,es-ES,es-orig';
+
   const subtitleArgs = includeSubtitles
     ? [
         '--write-subs',
         '--write-auto-subs',
         '--sub-langs',
-        'en,en-US,en-GB,en-orig,es,es-419,es-ES,es-orig',
+        subLangPattern,
         '--sub-format',
         'vtt/best',
         '--sleep-subtitles',
@@ -552,7 +571,13 @@ function attachLineReader(stream, onLine) {
   });
 }
 
-function startExtractionJob({ url, format, quality = 'max' }) {
+function startExtractionJob({
+  url,
+  format,
+  quality = 'max',
+  primarySubLangOnly = false,
+  primarySubLang = 'en',
+}) {
   const isAudio = format === 'mp3';
   const ext = isAudio ? 'mp3' : 'mp4';
   const safeQuality = normalizeQuality(quality);
@@ -573,6 +598,7 @@ function startExtractionJob({ url, format, quality = 'max' }) {
     speed: null,
     eta: null,
     error: null,
+    rateLimited: false,
     hintError: null,
     filePath: null,
     fileSize: 0,
@@ -611,10 +637,23 @@ function startExtractionJob({ url, format, quality = 'max' }) {
   }, EXTRACT_TIMEOUT_MS);
 
   const launchAttempt = (includeSubtitles) => {
-    const args = buildYtDlpArgs(url, ext, safeQuality, outTemplate, includeSubtitles, titleFilePath);
+    const args = buildYtDlpArgs(
+      url,
+      ext,
+      safeQuality,
+      outTemplate,
+      includeSubtitles,
+      titleFilePath,
+      Boolean(primarySubLangOnly),
+      primarySubLang
+    );
     console.log(
       `[Job ${jobId}] Starting ${ext.toUpperCase()} (${isAudio ? 'audio-0' : safeQuality}${
-        includeSubtitles && !isAudio ? ', subs' : ', no-subs'
+        includeSubtitles && !isAudio
+          ? primarySubLangOnly
+            ? `, primary-sub:${primarySubLang}`
+            : ', subs'
+          : ', no-subs'
       }) extraction: ${url}`
     );
 
@@ -688,11 +727,17 @@ function startExtractionJob({ url, format, quality = 'max' }) {
             ? `yt-dlp finished but output file was not created (likely exceeded MAX_FILESIZE ${MAX_FILESIZE})`
             : `yt-dlp exited with code ${code}`);
 
-        console.error(`[Job ${jobId}] Failed (code ${code}): ${detail}`);
+        const is429 =
+          /HTTP Error 429|429:\s*Too Many Requests|too many requests|rate.?limit|confirm you.?re not a bot/i.test(
+            `${combinedErr} ${detail}`
+          );
+
+        console.error(`[Job ${jobId}] Failed (code ${code}${is429 ? ', 429' : ''}): ${detail}`);
         cleanupJobFiles(jobId);
         job.state = 'error';
         job.phase = 'Failed';
-        job.error = detail.slice(0, 400);
+        job.rateLimited = is429;
+        job.error = (is429 ? `[RATE_LIMIT_429] ${detail}` : detail).slice(0, 420);
         job.completedAt = Date.now();
         job.updatedAt = Date.now();
         return;
@@ -1002,14 +1047,26 @@ app.post('/extract/start', requireApiKey, (req, res) => {
       .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
   }
 
-  const { url, format = 'mp4', quality = 'max' } = req.body || {};
+  const {
+    url,
+    format = 'mp4',
+    quality = 'max',
+    primarySubLangOnly = false,
+    primarySubLang = 'en',
+  } = req.body || {};
   if (!isValidYouTubeUrl(url)) {
     return res.status(400).json({ error: 'Invalid YouTube URL' });
   }
 
   const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
   const cleanQuality = normalizeQuality(quality);
-  const job = startExtractionJob({ url, format: cleanFormat, quality: cleanQuality });
+  const job = startExtractionJob({
+    url,
+    format: cleanFormat,
+    quality: cleanQuality,
+    primarySubLangOnly: Boolean(primarySubLangOnly),
+    primarySubLang: String(primarySubLang || 'en'),
+  });
 
   return res.status(202).json({
     jobId: job.id,
@@ -1035,6 +1092,7 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     speed: job.speed,
     eta: job.eta,
     error: job.error,
+    rateLimited: Boolean(job.rateLimited),
     fileSize: job.fileSize,
     format: job.format,
     quality: job.quality,
@@ -1330,6 +1388,669 @@ app.post('/dub/cancel/:jobId', requireApiKey, (req, res) => {
   dubJobs.delete(jobId);
   console.log(`[Dub ${jobId}] Cancelled by client`);
   return res.json({ ok: true });
+});
+
+// --- Phase 3: Persistent Background Language Queue & 60s Sequential Cron Worker ---
+const DUB_QUEUE_FILE = path.join(__dirname, 'dubQueue.json');
+const DUB_QUEUE_DIR = path.join(__dirname, 'dubs');
+const DUB_QUEUE_RETENTION_MS = 7 * 24 * 60 * 60_000; // Keep completed background dubs for 7 days
+let dubQueue = [];
+let dubCronRunning = false;
+
+function ensureDubQueueDir() {
+  if (!fs.existsSync(DUB_QUEUE_DIR)) {
+    fs.mkdirSync(DUB_QUEUE_DIR, { recursive: true });
+  }
+}
+
+function loadDubQueueFromDisk() {
+  try {
+    ensureDubQueueDir();
+    if (!fs.existsSync(DUB_QUEUE_FILE)) {
+      dubQueue = [];
+      return;
+    }
+    const raw = fs.readFileSync(DUB_QUEUE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      dubQueue = [];
+      return;
+    }
+    // Reset any job interrupted mid-run when the PC/sidecar restarted back to 'queued'
+    dubQueue = parsed.map((entry) =>
+      entry && entry.state === 'running'
+        ? { ...entry, state: 'queued', phase: 'Re-queued after sidecar restart', percent: 0 }
+        : entry
+    );
+  } catch (err) {
+    console.warn('[DubQueue] Could not read dubQueue.json, starting fresh:', err.message);
+    dubQueue = [];
+  }
+}
+
+function saveDubQueueToDisk() {
+  try {
+    ensureDubQueueDir();
+    const tmpFile = `${DUB_QUEUE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(dubQueue, null, 2), 'utf8');
+    fs.renameSync(tmpFile, DUB_QUEUE_FILE);
+  } catch (err) {
+    console.error('[DubQueue] Failed to save dubQueue.json:', err.message);
+  }
+}
+
+function sanitizeQueueEntryForClient(entry) {
+  return {
+    queueId: entry.queueId,
+    videoId: entry.videoId,
+    title: entry.title || null,
+    url: entry.url || null,
+    playlistId: entry.playlistId || null,
+    sourceLang: entry.sourceLang || 'en',
+    targetLang: entry.targetLang,
+    targetLabel: entry.targetLabel || entry.targetLang,
+    voice: entry.voice || '',
+    dubId: entry.dubId || `dub:${entry.targetLang}:${entry.voice || 'default'}`,
+    state: entry.state, // 'queued' | 'running' | 'ready' | 'error'
+    phase: entry.phase || '',
+    percent: entry.percent || 0,
+    error: entry.error || null,
+    sizeBytes: entry.sizeBytes || 0,
+    r2Key: entry.r2Key || null,
+    uploadedToR2: Boolean(entry.uploadedToR2),
+    syncedToMongo: Boolean(entry.syncedToMongo),
+    hasLocalMp3: Boolean(entry.outputMp3Path && fs.existsSync(entry.outputMp3Path)),
+    createdAt: entry.createdAt,
+    completedAt: entry.completedAt || null,
+  };
+}
+
+function isAllowedApiBaseUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'https:' && EFFECTIVE_ORIGINS.includes(u.origin)) return true;
+    if (
+      u.protocol === 'http:' &&
+      (u.hostname === 'localhost' || u.hostname === '127.0.0.1') &&
+      EFFECTIVE_ORIGINS.includes(u.origin)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedR2PresignedUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'https:' && u.hostname.endsWith('.r2.cloudflarestorage.com');
+  } catch {
+    return false;
+  }
+}
+
+function fetchSubtitlesForQueuedUrl(url, targetLang, queueId) {
+  return new Promise((resolve) => {
+    if (!isValidYouTubeUrl(url)) return resolve(null);
+    const tmpPrefix = path.join(os.tmpdir(), `studymedia-qsub-${queueId}`);
+    const outTemplate = `${tmpPrefix}.%(ext)s`;
+    const tgt = String(targetLang || 'es').toLowerCase().split('-')[0].replace(/[^a-z]/g, '') || 'es';
+    const subLangs = `${tgt},${tgt}-orig,en,en-US,en-orig`;
+    const args = [
+      '--no-playlist',
+      '--no-exec',
+      '--skip-download',
+      '--write-subs',
+      '--write-auto-subs',
+      '--sub-langs',
+      subLangs,
+      '--sub-format',
+      'vtt/best',
+      '-o',
+      outTemplate,
+      '--',
+      url,
+    ];
+    const proc = spawn(YT_DLP_BIN, args, { windowsHide: true });
+    const timer = setTimeout(() => terminateProc(proc), 90_000);
+
+    proc.on('close', () => {
+      clearTimeout(timer);
+      const tmpDir = os.tmpdir();
+      const basePrefix = `studymedia-qsub-${queueId}.`;
+      let picked = null;
+      try {
+        const vtts = fs
+          .readdirSync(tmpDir)
+          .filter((f) => f.startsWith(basePrefix) && f.toLowerCase().endsWith('.vtt'));
+        // Prefer targetLang if present, else English, else first VTT
+        const matchingTgt = vtts.find((f) =>
+          f.slice(basePrefix.length, -4).toLowerCase().startsWith(tgt)
+        );
+        const matchingEn = vtts.find((f) =>
+          f.slice(basePrefix.length, -4).toLowerCase().startsWith('en')
+        );
+        const chosen = matchingTgt || matchingEn || vtts[0];
+        if (chosen) {
+          const langCode = chosen.slice(basePrefix.length, -4) || 'en';
+          const vttText = fs.readFileSync(path.join(tmpDir, chosen), 'utf8');
+          if (vttText && vttText.trim()) {
+            picked = {
+              vtt: vttText,
+              sourceLang: matchingTgt ? tgt : langCode,
+            };
+          }
+        }
+        for (const f of vtts) {
+          fs.unlink(path.join(tmpDir, f), () => {});
+        }
+      } catch {
+        // ignore
+      }
+      resolve(picked);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
+async function uploadAndSyncQueuedDub(entry, mp3Path, sizeBytes) {
+  const mp3Buffer = fs.readFileSync(mp3Path);
+  let uploadUrl = isAllowedR2PresignedUrl(entry.r2UploadUrl) ? entry.r2UploadUrl : '';
+  let r2Key = entry.r2Key || null;
+  const validApiBase = isAllowedApiBaseUrl(entry.apiBaseUrl)
+    ? entry.apiBaseUrl.replace(/\/+$/, '')
+    : '';
+  const authToken = (entry.authToken || '').trim();
+
+  let uploadedToR2 = false;
+  let syncedToMongo = false;
+
+  // 1) Try pre-provided R2 Presigned PUT URL first
+  if (uploadUrl) {
+    try {
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'audio/mpeg' },
+        body: mp3Buffer,
+      });
+      if (putRes.ok) {
+        uploadedToR2 = true;
+      } else {
+        uploadUrl = ''; // likely expired after 15m in queue -> try fresh presign via authToken below
+      }
+    } catch {
+      uploadUrl = '';
+    }
+  }
+
+  // 2) If not yet uploaded and we have valid API base + JWT token, request a fresh R2 Presigned PUT URL
+  if (!uploadedToR2 && validApiBase && authToken) {
+    try {
+      const presignRes = await fetch(`${validApiBase}/api/r2/upload-url`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          type: 'dub',
+          lang: entry.targetLang,
+          fileName: `${entry.videoId || entry.queueId}-${entry.targetLang}.mp3`,
+          contentType: 'audio/mpeg',
+          sizeBytes,
+        }),
+      });
+      if (presignRes.ok) {
+        const data = await presignRes.json().catch(() => ({}));
+        if (data?.uploadUrl && isAllowedR2PresignedUrl(data.uploadUrl) && data?.r2Key) {
+          const putRes = await fetch(data.uploadUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'audio/mpeg' },
+            body: mp3Buffer,
+          });
+          if (putRes.ok) {
+            uploadedToR2 = true;
+            r2Key = data.r2Key;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[DubQueue ${entry.queueId}] R2 upload skipped:`, err.message);
+    }
+  }
+
+  // 3) If uploaded to R2 and authenticated, sync dub metadata to MongoDB playlists so all devices see "Cloud Ready"
+  if (uploadedToR2 && r2Key && validApiBase && authToken && entry.videoId) {
+    try {
+      const plRes = await fetch(`${validApiBase}/api/playlists`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (plRes.ok) {
+        const plData = await plRes.json().catch(() => ({}));
+        const ownedPlaylists = (plData?.playlists || []).filter((pl) => pl && pl.isOwner !== false);
+        const dubMeta = {
+          id: entry.dubId,
+          lang: entry.targetLang,
+          label: entry.targetLabel || entry.targetLang.toUpperCase(),
+          voice: entry.voice || '',
+          r2Key,
+          sizeBytes,
+          createdAt: new Date().toISOString(),
+        };
+        let touched = false;
+        const updatedPlaylists = ownedPlaylists.map((pl) => {
+          let plChanged = false;
+          const nextItems = (pl.items || []).map((item) => {
+            const idMatch = item.id === entry.videoId || item.videoId === entry.videoId;
+            if (!idMatch) return item;
+            plChanged = true;
+            touched = true;
+            const prevDubs = Array.isArray(item.dubs) ? item.dubs : [];
+            return {
+              ...item,
+              dubs: [...prevDubs.filter((d) => d.id !== entry.dubId), dubMeta],
+            };
+          });
+          return plChanged ? { ...pl, updatedAt: Date.now(), items: nextItems } : pl;
+        });
+
+        if (touched) {
+          const syncRes = await fetch(`${validApiBase}/api/playlists/sync`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ playlists: updatedPlaylists }),
+          });
+          syncedToMongo = syncRes.ok;
+        }
+      }
+    } catch (err) {
+      console.warn(`[DubQueue ${entry.queueId}] MongoDB playlist sync skipped:`, err.message);
+    }
+  }
+
+  return { uploadedToR2, r2Key: uploadedToR2 ? r2Key : null, syncedToMongo };
+}
+
+function pruneOldDubQueueEntries() {
+  const now = Date.now();
+  let changed = false;
+  dubQueue = dubQueue.filter((entry) => {
+    const isTerminal = entry.state === 'ready' || entry.state === 'error';
+    const refTs = entry.completedAt || entry.createdAt || now;
+    if (isTerminal && now - refTs > DUB_QUEUE_RETENTION_MS) {
+      if (entry.vttPath) fs.unlink(entry.vttPath, () => {});
+      if (entry.outputMp3Path) fs.unlink(entry.outputMp3Path, () => {});
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  if (changed) saveDubQueueToDisk();
+}
+
+async function processNextQueuedDub() {
+  if (dubCronRunning || activeJobs > 0 || activeDubJobs > 0) return;
+  if (!isDubbingReady()) return;
+
+  pruneOldDubQueueEntries();
+  const nextEntry = dubQueue.find((e) => e && e.state === 'queued');
+  if (!nextEntry) return;
+
+  dubCronRunning = true;
+  activeDubJobs += 1;
+  nextEntry.state = 'running';
+  nextEntry.phase = 'Preparing captions...';
+  nextEntry.percent = 2;
+  nextEntry.error = null;
+  saveDubQueueToDisk();
+
+  const queueId = nextEntry.queueId;
+  const payloadPath = path.join(os.tmpdir(), `studymedia-qdub-${queueId}.json`);
+  ensureDubQueueDir();
+  const outputMp3Path = path.join(DUB_QUEUE_DIR, `${queueId}.mp3`);
+
+  try {
+    let vttText = '';
+    let sourceLang = nextEntry.sourceLang || 'en';
+    if (nextEntry.vttPath && fs.existsSync(nextEntry.vttPath)) {
+      vttText = fs.readFileSync(nextEntry.vttPath, 'utf8');
+    } else if (nextEntry.url) {
+      nextEntry.phase = 'Fetching YouTube captions...';
+      const fetchedSub = await fetchSubtitlesForQueuedUrl(
+        nextEntry.url,
+        nextEntry.targetLang,
+        queueId
+      );
+      if (fetchedSub?.vtt) {
+        vttText = fetchedSub.vtt;
+        sourceLang = fetchedSub.sourceLang || sourceLang;
+      }
+    }
+
+    if (!vttText || !vttText.trim()) {
+      throw new Error('No WebVTT captions available for background AI dubbing.');
+    }
+
+    fs.writeFileSync(
+      payloadPath,
+      JSON.stringify({
+        vtt: vttText,
+        sourceLang,
+        targetLang: nextEntry.targetLang,
+        voice: nextEntry.voice || '',
+        totalDurationSec: Number(nextEntry.totalDurationSec) || 0,
+        outputPath: outputMp3Path,
+        modelDir: KOKORO_MODEL_DIR,
+        ffmpegPath: FFMPEG_LOCATION,
+      }),
+      'utf8'
+    );
+
+    const workerPath = path.join(__dirname, 'dub_worker.py');
+    const pythonBin = resolveDubPythonBin();
+    console.log(
+      `[DubQueue ${queueId}] Starting background dub for ${nextEntry.videoId} (${sourceLang} -> ${nextEntry.targetLang})`
+    );
+
+    await new Promise((resolve, reject) => {
+      const stderrLines = [];
+      const proc = spawn(pythonBin, [workerPath, payloadPath], {
+        windowsHide: true,
+        env: {
+          ...process.env,
+          KOKORO_MODEL_DIR,
+          PYTHONIOENCODING: 'utf-8',
+        },
+      });
+
+      const killTimer = setTimeout(() => {
+        terminateProc(proc);
+        reject(new Error(`Background dub timed out after ${Math.round(DUB_TIMEOUT_MS / 60_000)}m`));
+      }, DUB_TIMEOUT_MS);
+
+      attachLineReader(proc.stdout, (line) => {
+        try {
+          const msg = JSON.parse(String(line || '').trim());
+          if (msg.phase) nextEntry.phase = String(msg.phase);
+          if (typeof msg.percent === 'number' && Number.isFinite(msg.percent)) {
+            nextEntry.percent = Math.min(99, Math.max(0, Math.round(msg.percent)));
+          }
+        } catch {
+          // ignore non-JSON
+        }
+      });
+
+      attachLineReader(proc.stderr, (line) => {
+        const t = String(line || '').trim();
+        if (t) {
+          stderrLines.push(t);
+          if (stderrLines.length > 25) stderrLines.shift();
+        }
+      });
+
+      proc.on('error', (err) => {
+        clearTimeout(killTimer);
+        reject(new Error(`Failed to launch dub_worker.py: ${err.message}`));
+      });
+
+      proc.on('close', (code) => {
+        clearTimeout(killTimer);
+        fs.unlink(payloadPath, () => {});
+        let size = 0;
+        if (code === 0 && fs.existsSync(outputMp3Path)) {
+          try {
+            size = fs.statSync(outputMp3Path).size;
+          } catch {
+            size = 0;
+          }
+        }
+        if (code !== 0 || size <= 0) {
+          const explicit = stderrLines.find((l) => l.startsWith('DUB_ERROR:'));
+          const detail = explicit
+            ? explicit.replace(/^DUB_ERROR:\s*/, '').trim()
+            : stderrLines.slice(-3).join(' | ') || `Dub worker exited with code ${code}`;
+          return reject(new Error(detail));
+        }
+        resolve(size);
+      });
+    });
+
+    const sizeBytes = fs.statSync(outputMp3Path).size;
+    nextEntry.outputMp3Path = outputMp3Path;
+    nextEntry.sizeBytes = sizeBytes;
+    nextEntry.phase = 'Uploading to Cloud Vault...';
+    nextEntry.percent = 98;
+
+    const cloudRes = await uploadAndSyncQueuedDub(nextEntry, outputMp3Path, sizeBytes);
+    nextEntry.uploadedToR2 = cloudRes.uploadedToR2;
+    nextEntry.syncedToMongo = cloudRes.syncedToMongo;
+    if (cloudRes.r2Key) nextEntry.r2Key = cloudRes.r2Key;
+
+    // Scrub transient credentials & input VTT file once completed
+    nextEntry.authToken = '';
+    nextEntry.r2UploadUrl = '';
+    if (nextEntry.vttPath) {
+      fs.unlink(nextEntry.vttPath, () => {});
+      nextEntry.vttPath = null;
+    }
+
+    nextEntry.state = 'ready';
+    nextEntry.percent = 100;
+    nextEntry.phase = cloudRes.uploadedToR2 ? 'Ready (Cloud Vault + Local)' : 'Ready';
+    nextEntry.completedAt = Date.now();
+    saveDubQueueToDisk();
+    console.log(
+      `[DubQueue ${queueId}] Completed (${(sizeBytes / (1024 * 1024)).toFixed(2)} MB, R2=${
+        cloudRes.uploadedToR2
+      })`
+    );
+  } catch (err) {
+    fs.unlink(payloadPath, () => {});
+    if (fs.existsSync(outputMp3Path)) fs.unlink(outputMp3Path, () => {});
+    nextEntry.authToken = '';
+    nextEntry.r2UploadUrl = '';
+    if (nextEntry.vttPath) {
+      fs.unlink(nextEntry.vttPath, () => {});
+      nextEntry.vttPath = null;
+    }
+    nextEntry.state = 'error';
+    nextEntry.phase = 'Failed';
+    nextEntry.error = String(err?.message || 'Background dub failed').slice(0, 420);
+    nextEntry.completedAt = Date.now();
+    saveDubQueueToDisk();
+    console.error(`[DubQueue ${queueId}] Failed:`, nextEntry.error);
+  } finally {
+    activeDubJobs = Math.max(0, activeDubJobs - 1);
+    dubCronRunning = false;
+    // If more queued items remain and sidecar is still idle, schedule next item after 5s breather
+    if (dubQueue.some((e) => e && e.state === 'queued')) {
+      setTimeout(() => {
+        processNextQueuedDub().catch(() => {});
+      }, 5000).unref();
+    }
+  }
+}
+
+loadDubQueueFromDisk();
+
+// Background cron checks every 60 seconds when idle
+setInterval(() => {
+  processNextQueuedDub().catch(() => {});
+}, 60_000).unref();
+
+// Resume any pending queued dubs 10s after sidecar startup
+setTimeout(() => {
+  processNextQueuedDub().catch(() => {});
+}, 10_000).unref();
+
+app.post('/dub/queue', requireApiKey, (req, res) => {
+  if (!isDubbingReady()) {
+    return res
+      .status(503)
+      .json({ error: 'Kokoro-82M model files or dub_worker.py not found on Home Sidecar.' });
+  }
+
+  const {
+    videoId = '',
+    title = '',
+    url = '',
+    playlistId = '',
+    sourceLang = 'en',
+    targetLang = 'es',
+    targetLabel = '',
+    voice = '',
+    totalDurationSec = 0,
+    vtt = '',
+    r2UploadUrl = '',
+    r2Key = '',
+    apiBaseUrl = '',
+    authToken = '',
+  } = req.body || {};
+
+  const cleanVideoId = String(videoId || '').trim();
+  const cleanTargetLang =
+    String(targetLang || 'es')
+      .toLowerCase()
+      .trim()
+      .split('-')[0] || 'es';
+  const cleanVoice = String(voice || '').trim();
+
+  if (!cleanVideoId) {
+    return res.status(400).json({ error: 'videoId is required to enqueue a background dub.' });
+  }
+  if ((!vtt || !String(vtt).trim()) && !isValidYouTubeUrl(url)) {
+    return res
+      .status(400)
+      .json({ error: 'Either WebVTT captions (vtt) or a valid YouTube url is required.' });
+  }
+
+  // Deduplicate active queued/running job for the exact same videoId + targetLang + voice
+  const existing = dubQueue.find(
+    (e) =>
+      e &&
+      (e.state === 'queued' || e.state === 'running') &&
+      e.videoId === cleanVideoId &&
+      e.targetLang === cleanTargetLang &&
+      (e.voice || '') === cleanVoice
+  );
+  if (existing) {
+    const position =
+      dubQueue.filter((e) => e.state === 'queued' || e.state === 'running').indexOf(existing) + 1;
+    return res.status(200).json({
+      queueId: existing.queueId,
+      deduplicated: true,
+      position,
+      item: sanitizeQueueEntryForClient(existing),
+    });
+  }
+
+  const queueId = crypto.randomBytes(8).toString('hex');
+  ensureDubQueueDir();
+  let vttPath = null;
+  if (vtt && typeof vtt === 'string' && vtt.trim()) {
+    vttPath = path.join(DUB_QUEUE_DIR, `${queueId}.vtt`);
+    fs.writeFileSync(vttPath, vtt, 'utf8');
+  }
+
+  const dubId = `dub:${cleanTargetLang}:${cleanVoice || 'default'}`;
+  const entry = {
+    queueId,
+    videoId: cleanVideoId,
+    title: String(title || '').slice(0, 200),
+    url: isValidYouTubeUrl(url) ? url : '',
+    playlistId: String(playlistId || '').slice(0, 120),
+    sourceLang: String(sourceLang || 'en').trim(),
+    targetLang: cleanTargetLang,
+    targetLabel: String(targetLabel || cleanTargetLang.toUpperCase()).slice(0, 60),
+    voice: cleanVoice,
+    dubId,
+    totalDurationSec: Number(totalDurationSec) || 0,
+    vttPath,
+    r2UploadUrl: isAllowedR2PresignedUrl(r2UploadUrl) ? r2UploadUrl : '',
+    r2Key: String(r2Key || '').slice(0, 300) || null,
+    apiBaseUrl: isAllowedApiBaseUrl(apiBaseUrl) ? apiBaseUrl : '',
+    authToken: String(authToken || '').trim(),
+    state: 'queued',
+    phase: 'Queued for background dub',
+    percent: 0,
+    error: null,
+    outputMp3Path: null,
+    sizeBytes: 0,
+    uploadedToR2: false,
+    syncedToMongo: false,
+    createdAt: Date.now(),
+    completedAt: null,
+  };
+
+  dubQueue.push(entry);
+  saveDubQueueToDisk();
+
+  const position = dubQueue.filter((e) => e.state === 'queued' || e.state === 'running').length;
+  console.log(
+    `[DubQueue ${queueId}] Enqueued ${cleanVideoId} -> ${cleanTargetLang} (${cleanVoice || 'default'}), position #${position}`
+  );
+
+  // Kick idle worker gently after 3s if nothing else is running
+  setTimeout(() => {
+    processNextQueuedDub().catch(() => {});
+  }, 3000).unref();
+
+  return res.status(202).json({
+    queueId,
+    state: 'queued',
+    position,
+    item: sanitizeQueueEntryForClient(entry),
+  });
+});
+
+app.get('/dub/queue/status', requireApiKey, (req, res) => {
+  const filterVideoId = String(req.query.videoId || '').trim();
+  const filtered = filterVideoId
+    ? dubQueue.filter((e) => e && e.videoId === filterVideoId)
+    : dubQueue;
+  return res.json({
+    cronRunning: dubCronRunning,
+    pendingCount: dubQueue.filter((e) => e && (e.state === 'queued' || e.state === 'running'))
+      .length,
+    items: filtered.map(sanitizeQueueEntryForClient),
+  });
+});
+
+app.get('/dub/queue/download/:queueId', requireApiKey, (req, res) => {
+  const entry = dubQueue.find((e) => e && e.queueId === req.params.queueId);
+  if (!entry) {
+    return res.status(404).json({ error: 'Queued dub entry not found' });
+  }
+  if (entry.state !== 'ready' || !entry.outputMp3Path || !fs.existsSync(entry.outputMp3Path)) {
+    return res.status(409).json({
+      error: entry.error || `Queued dub is not ready yet (state: ${entry.state})`,
+    });
+  }
+
+  res.setHeader('Content-Type', 'audio/mpeg');
+  if (entry.sizeBytes > 0) {
+    res.setHeader('Content-Length', String(entry.sizeBytes));
+  }
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="dub-${entry.queueId}-${entry.targetLang}.mp3"`
+  );
+
+  const stream = fs.createReadStream(entry.outputMp3Path);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream queued dub MP3' });
+  });
+  stream.pipe(res);
 });
 
 // Reject all unknown routes cleanly
