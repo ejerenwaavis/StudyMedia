@@ -137,10 +137,10 @@ function buildAuthHeaders(apiKey, extra = {}) {
 }
 
 /**
- * Tier 1 Health Check with strict 1500ms AbortController timeout so the UI
- * never hangs when the home desktop is asleep or unreachable.
+ * Tier 1 Health Check with 3500ms AbortController timeout (accommodates Tailscale DERP/WireGuard
+ * first-packet wakeup over mobile networks without hanging the UI when asleep/offline).
  */
-export async function checkSidecarHealth(sidecarUrl, apiKey, timeoutMs = 1500) {
+export async function checkSidecarHealth(sidecarUrl, apiKey, timeoutMs = 3500) {
   const stored = loadSidecarConfig();
   const cleanUrl = normalizeBaseUrl(sidecarUrl !== undefined ? sidecarUrl : stored.sidecarUrl);
   const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
@@ -260,21 +260,31 @@ export async function extractViaSidecar({
   });
 
   // Step 1: Start async extraction job
-  const startRes = await fetch(`${cleanUrl}/extract/start`, {
-    method: 'POST',
-    headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      url,
-      format,
-      quality: resolvedQuality,
-      primarySubLangOnly: Boolean(primarySubLangOnly),
-      primarySubLang: String(primarySubLang || 'en'),
-    }),
-    signal,
-  });
+  let startRes;
+  try {
+    startRes = await fetch(`${cleanUrl}/extract/start`, {
+      method: 'POST',
+      headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        url,
+        format,
+        quality: resolvedQuality,
+        primarySubLangOnly: Boolean(primarySubLangOnly),
+        primarySubLang: String(primarySubLang || 'en'),
+      }),
+      signal,
+    });
+  } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') throw netErr;
+    const err = new Error(netErr?.message || 'Unable to reach Home Sidecar.');
+    err.isSidecarDisconnect = true;
+    throw err;
+  }
 
   if (startRes.status === 401 || startRes.status === 403) {
-    throw new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+    const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+    err.isSidecarDisconnect = true;
+    throw err;
   }
 
   if (!startRes.ok) {
@@ -284,6 +294,9 @@ export async function extractViaSidecar({
     );
     const err = new Error(errMsg);
     if (startRes.status === 429) err.isRateLimit429 = true;
+    if (startRes.status === 502 || startRes.status === 503 || startRes.status === 504) {
+      err.isSidecarDisconnect = true;
+    }
     throw err;
   }
 
@@ -342,25 +355,35 @@ export async function extractViaSidecar({
       }
       transientFailures += 1;
       if (transientFailures >= 4) {
-        throw new Error('Lost connection to Home Sidecar while polling extraction status.');
+        const err = new Error('Lost connection to Home Sidecar while polling extraction status.');
+        err.isSidecarDisconnect = true;
+        throw err;
       }
       continue;
     }
 
     if (statusRes.status === 401 || statusRes.status === 403) {
-      throw new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+      const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+      err.isSidecarDisconnect = true;
+      throw err;
     }
 
     if (statusRes.status === 404) {
-      throw new Error('Extraction job expired or was cleared on Home Sidecar. Please retry.');
+      const err = new Error(
+        'Extraction job expired or Home Sidecar restarted mid-download. Ready to resume.'
+      );
+      err.isSidecarDisconnect = true;
+      throw err;
     }
 
     if (!statusRes.ok) {
       transientFailures += 1;
       if (transientFailures >= 4) {
-        throw new Error(
+        const err = new Error(
           await readErrorMessage(statusRes, `Sidecar status error (HTTP ${statusRes.status})`)
         );
+        if (statusRes.status >= 500) err.isSidecarDisconnect = true;
+        throw err;
       }
       continue;
     }
@@ -444,20 +467,32 @@ export async function extractViaSidecar({
     totalBytes: readyFileSize,
   });
 
-  const dlRes = await fetch(`${cleanUrl}/extract/download/${encodeURIComponent(jobId)}`, {
-    method: 'GET',
-    headers: buildAuthHeaders(resolvedKey),
-    signal,
-  });
+  let dlRes;
+  try {
+    dlRes = await fetch(`${cleanUrl}/extract/download/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(resolvedKey),
+      signal,
+    });
+  } catch (dlNetErr) {
+    if (signal?.aborted || dlNetErr?.name === 'AbortError') throw dlNetErr;
+    const err = new Error('Connection dropped while saving file from Home Sidecar.');
+    err.isSidecarDisconnect = true;
+    throw err;
+  }
 
   if (dlRes.status === 401 || dlRes.status === 403) {
-    throw new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+    const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+    err.isSidecarDisconnect = true;
+    throw err;
   }
 
   if (!dlRes.ok) {
-    throw new Error(
+    const err = new Error(
       await readErrorMessage(dlRes, `Failed to download extracted file (HTTP ${dlRes.status})`)
     );
+    if (dlRes.status >= 500 || dlRes.status === 404) err.isSidecarDisconnect = true;
+    throw err;
   }
 
   const mimeType =

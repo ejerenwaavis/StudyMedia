@@ -162,6 +162,8 @@ function SortableQueueCard({
     queueEntry?.status === 'cooldown' ||
     queueEntry?.status === 'backoff';
   const isQueuedWaiting = queueEntry?.status === 'queued';
+  const isPausedWaiting = queueEntry?.status === 'paused';
+  const isErrorRetryable = queueEntry?.status === 'error';
 
   return (
     <div
@@ -335,13 +337,23 @@ function SortableQueueCard({
               </span>
             )}
 
-            {/* Queued (#N) badge with one-tap Cancel 'X' */}
-            {isQueuedWaiting && (
+            {/* Queued / Paused / Error (#N) badge with one-tap Cancel 'X' */}
+            {(isQueuedWaiting || isPausedWaiting || isErrorRetryable) && (
               <span
                 onClick={(e) => e.stopPropagation()}
-                className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300"
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                  isErrorRetryable
+                    ? 'border-red-500/40 bg-red-500/15 text-red-300'
+                    : isPausedWaiting
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                    : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                }`}
               >
-                Queued (#{queueEntry.position || 2})
+                {isErrorRetryable
+                  ? `Retry (#${queueEntry.position || 1})`
+                  : isPausedWaiting
+                  ? `Paused (#${queueEntry.position || 1})`
+                  : `Queued (#${queueEntry.position || 2})`}
                 {onCancelQueuedDownload && (
                   <button
                     type="button"
@@ -350,7 +362,7 @@ function SortableQueueCard({
                       onCancelQueuedDownload(itemId);
                     }}
                     title="Remove from download queue"
-                    className="ml-0.5 rounded p-0.5 text-amber-300 hover:bg-black/30 hover:text-white"
+                    className="ml-0.5 rounded p-0.5 opacity-85 hover:bg-black/30 hover:text-white hover:opacity-100"
                   >
                     <X className="h-2.5 w-2.5" />
                   </button>
@@ -417,10 +429,10 @@ function SortableQueueCard({
       )}
 
       {/* Per-item sequential download error badge */}
-      {downloadError && !item.isOfflineReady && !queueEntry && (
+      {(queueEntry?.error || downloadError) && !item.isOfflineReady && !isActivelyDownloading && (
         <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-300">
           <AlertCircle className="h-3 w-3 shrink-0" />
-          <span className="truncate">{downloadError}</span>
+          <span className="truncate">{queueEntry?.error || downloadError}</span>
         </div>
       )}
 
@@ -477,7 +489,10 @@ function SortableQueueCard({
                   Local
                 </button>
 
-                {sidecarConfigured && item.sourceType === 'youtube' && !isQueuedWaiting && (
+                {sidecarConfigured &&
+                  item.sourceType === 'youtube' &&
+                  !isQueuedWaiting &&
+                  !isPausedWaiting && (
                   <button
                     type="button"
                     disabled={isActivelyDownloading}
@@ -751,6 +766,8 @@ export default function QueuePanel({
   onStartPlaylistDownload,
   onTogglePausePlaylistDownload,
   onCancelPlaylistDownload,
+  onResumeDownloadQueue,
+  onClearDownloadQueue,
   onBulkDownloadSelected,
   onBulkSaveToFolder,
   onBulkSaveToCloud,
@@ -1456,10 +1473,17 @@ export default function QueuePanel({
                   <button
                     type="button"
                     disabled={bulkDownloadEligible.length === 0}
-                    onClick={() => {
-                      onBulkDownloadSelected?.(bulkDownloadEligible, batchFormat, videoQuality);
-                      setBulkMode(false);
-                      setSelectedIds(new Set());
+                    onClick={async () => {
+                      const res = await onBulkDownloadSelected?.(
+                        bulkDownloadEligible,
+                        batchFormat,
+                        videoQuality
+                      );
+                      // Only clear checkboxes AFTER items are safely stored in downloadQueue & localStorage!
+                      if (res?.persisted !== false) {
+                        setBulkMode(false);
+                        setSelectedIds(new Set());
+                      }
                     }}
                     className="flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -1555,8 +1579,46 @@ export default function QueuePanel({
             </div>
           )}
 
-          {/* Unified Sticky Sidecar Queue Progress Bar */}
-          {batchDownload && (
+          {/* Persistent Paused / Saved Download Queue Card (survives refresh & Sidecar offline!) */}
+          {batchDownload && !batchDownload.isRunning && batchDownload.pendingCount > 0 && (
+            <div className="space-y-2 rounded-xl border border-amber-500/45 bg-obsidian-950/95 p-2.5 shadow-lg">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex min-w-0 items-center gap-1.5 font-bold text-amber-300">
+                  <Pause className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="truncate">
+                    Saved Download Queue ({batchDownload.pendingCount}{' '}
+                    {batchDownload.pendingCount === 1 ? 'item' : 'items'})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onClearDownloadQueue || onCancelPlaylistDownload}
+                  title="Clear saved download queue"
+                  className="shrink-0 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[10px] font-semibold text-red-400 hover:bg-red-500/20"
+                >
+                  Clear Queue
+                </button>
+              </div>
+
+              <p className="text-[10px] leading-snug text-zinc-400">
+                {batchDownload.awaitingReconnect
+                  ? 'Sidecar was offline — your selected items are safely saved and will prompt to resume when back online.'
+                  : 'Your download queue is paused and saved on this device.'}
+              </p>
+
+              <button
+                type="button"
+                onClick={onResumeDownloadQueue || onTogglePausePlaylistDownload}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-black transition hover:bg-emerald-400"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                Resume Queue ({batchDownload.pendingCount})
+              </button>
+            </div>
+          )}
+
+          {/* Unified Sticky Active Sidecar Queue Progress Bar */}
+          {batchDownload && batchDownload.isRunning && (
             <div className="space-y-1.5 rounded-xl border border-emerald-500/40 bg-obsidian-950/95 p-2.5 shadow-lg">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="flex min-w-0 items-center gap-1.5 font-semibold text-emerald-300">

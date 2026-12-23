@@ -10,8 +10,9 @@ import {
   getActiveFolderHandle,
   readMediaFromFolder,
   saveMediaToFolder,
-  toSafeFileStem,
 } from '../storage/folderStorage.js';
+
+export const DOWNLOAD_QUEUE_STORAGE_KEY = 'studymedia_download_queue';
 
 const COOLDOWN_MIN_SEC = 15;
 const COOLDOWN_MAX_SEC = 35;
@@ -24,30 +25,82 @@ function randomCooldownSeconds() {
   );
 }
 
-function isActiveEntryStatus(status) {
+function isUnfinishedStatus(status) {
   return (
     status === 'queued' ||
     status === 'downloading' ||
     status === 'cooldown' ||
-    status === 'backoff'
+    status === 'backoff' ||
+    status === 'paused' ||
+    status === 'error'
   );
 }
 
+function loadSavedQueueFromStorage() {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(DOWNLOAD_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const restored = [];
+    const seen = new Set();
+    for (const item of parsed) {
+      if (!item || !item.itemId || !item.url || item.status === 'done') continue;
+      if (seen.has(item.itemId)) continue;
+      seen.add(item.itemId);
+
+      // Reset any interrupted 'downloading' / 'queued' / 'cooldown' / 'backoff' item to 'paused' on reload
+      const normalizedStatus = item.status === 'error' ? 'error' : 'paused';
+      restored.push({
+        itemId: String(item.itemId),
+        playlistId: String(item.playlistId || 'default'),
+        url: String(item.url),
+        title: String(item.title || `Lecture (${item.itemId})`),
+        thumbnail: item.thumbnail || null,
+        duration: Number(item.duration) || 0,
+        localBlobId: item.localBlobId || null,
+        format: item.format === 'mp3' ? 'mp3' : 'mp4',
+        quality: item.quality || 'max',
+        autoPlayOnComplete: false,
+        status: normalizedStatus,
+        retryable: true,
+        error: item.error || null,
+        progress: {
+          phase:
+            normalizedStatus === 'error'
+              ? item.error || 'Error — ready to retry'
+              : 'Paused — ready to resume',
+          pct: 0,
+          speed: null,
+          eta: null,
+          receivedBytes: 0,
+          totalBytes: 0,
+        },
+      });
+    }
+    return restored;
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Unified Automatic Sequential Sidecar Download Queue.
- * - Single source of truth for ALL sidecar downloads (single-click "Sidecar", "Download Selected",
- *   "Download Playlist Offline", and auto-sync downloads).
- * - Clicking "Sidecar" while another lecture is downloading NEVER interrupts or throws "Sidecar is busy";
- *   it appends to the sequential queue, assigns a live position (#2, #3...), and starts automatically.
- * - Supports per-item cancellation ('X' on any queued or active row), global Pause/Resume, Cancel All,
- *   randomized 15–35s multi-item pacing cooldowns, 120s YouTube 429 auto-backoff, and direct Device Folder writes.
+ * Persistent Resilient Sequential Sidecar Download Queue.
+ * - Persists unfinished items to localStorage (`studymedia_download_queue`) on every state change.
+ * - Always queues & persists items FIRST before probing the Home Sidecar so user selections are NEVER lost.
+ * - On Sidecar offline, network drop, timeout, or 502/503, non-destructively pauses the queue and preserves
+ *   every pending item so StudyMedia can prompt "Resume Queue?" the moment Sidecar reconnects.
  */
 export class UnifiedSidecarQueue {
   constructor() {
-    this.queue = [];
+    this.queue = loadSavedQueueFromStorage();
     this.running = false;
-    this.paused = false;
-    this.cancelAllRequested = false;
+    this.paused = this.queue.length > 0;
+    this.awaitingReconnect = this.queue.length > 0;
+    this.clearAllRequested = false;
+    this.pauseRunnerRequested = false;
     this.currentItemAbort = null;
     this.currentEntryId = null;
     this._resumeResolver = null;
@@ -58,15 +111,64 @@ export class UnifiedSidecarQueue {
     this.callbacks = { ...this.callbacks, ...callbacks };
   }
 
+  /**
+   * Push hydrated localStorage queue state into React state on initial mount.
+   */
+  syncInitialState() {
+    this._emit();
+  }
+
+  _persistQueue() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const unfinished = this.queue.filter((e) => e && isUnfinishedStatus(e.status));
+      if (unfinished.length === 0) {
+        localStorage.removeItem(DOWNLOAD_QUEUE_STORAGE_KEY);
+        return;
+      }
+      const serializable = unfinished.map((e) => ({
+        itemId: e.itemId,
+        playlistId: e.playlistId || 'default',
+        url: e.url,
+        title: e.title,
+        thumbnail: e.thumbnail || null,
+        duration: e.duration || 0,
+        localBlobId: e.localBlobId || null,
+        format: e.format === 'mp3' ? 'mp3' : 'mp4',
+        quality: e.quality || 'max',
+        status:
+          e.status === 'downloading' || e.status === 'cooldown' || e.status === 'backoff'
+            ? 'paused'
+            : e.status,
+        error: e.error || null,
+        retryable: true,
+      }));
+      localStorage.setItem(DOWNLOAD_QUEUE_STORAGE_KEY, JSON.stringify(serializable));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+
+  getPendingCount() {
+    return this.queue.filter((e) => e && isUnfinishedStatus(e.status)).length;
+  }
+
+  hasPausedOrPendingItems() {
+    return !this.running && this.getPendingCount() > 0;
+  }
+
+  isAwaitingReconnect() {
+    return Boolean(this.awaitingReconnect && !this.running && this.getPendingCount() > 0);
+  }
+
   getSnapshot() {
-    // Compute 1-based queue position across all active + queued entries
     let pos = 0;
     return this.queue.map((entry) => {
-      const active = isActiveEntryStatus(entry.status);
-      if (active) pos += 1;
+      const unfinished = isUnfinishedStatus(entry.status);
+      if (unfinished) pos += 1;
       return {
         ...entry,
-        position: active ? pos : null,
+        position: unfinished ? pos : null,
         progress: entry.progress ? { ...entry.progress } : null,
       };
     });
@@ -77,36 +179,67 @@ export class UnifiedSidecarQueue {
     const total = this.queue.length;
     const completed = this.queue.filter((e) => e.status === 'done').length;
     const failed = this.queue.filter((e) => e.status === 'error').length;
-    const activeOrQueued = snapshot.filter((e) => isActiveEntryStatus(e.status));
+    const unfinished = snapshot.filter((e) => isUnfinishedStatus(e.status));
     const current =
       snapshot.find(
         (e) =>
           e.status === 'downloading' ||
           e.status === 'cooldown' ||
           e.status === 'backoff'
-      ) || activeOrQueued[0] || null;
+      ) ||
+      unfinished[0] ||
+      null;
 
-    const summary =
-      this.running && current
-        ? {
-            playlistId: current.playlistId || null,
-            status: this.paused ? 'paused' : current.status,
-            currentIndex: Math.min(total, completed + failed + 1),
-            total: Math.max(1, total),
-            completed,
-            failed,
-            queuedCount: snapshot.filter((e) => e.status === 'queued').length,
-            activeItemId: current.itemId,
-            activeItemTitle: current.title,
-            itemPct: current.progress?.pct ?? null,
-            receivedBytes: current.progress?.receivedBytes || 0,
-            totalBytes: current.progress?.totalBytes || 0,
-            phase: current.progress?.phase || 'Downloading...',
-            speed: current.progress?.speed || null,
-            eta: current.progress?.eta || null,
-            format: current.format,
-          }
-        : null;
+    let summary = null;
+    if (this.running && current) {
+      summary = {
+        isRunning: true,
+        isPaused: this.paused,
+        awaitingReconnect: false,
+        pendingCount: unfinished.length,
+        playlistId: current.playlistId || null,
+        status: this.paused ? 'paused' : current.status,
+        currentIndex: Math.min(total, completed + 1),
+        total: Math.max(1, total),
+        completed,
+        failed,
+        queuedCount: snapshot.filter((e) => e.status === 'queued').length,
+        activeItemId: current.itemId,
+        activeItemTitle: current.title,
+        itemPct: current.progress?.pct ?? null,
+        receivedBytes: current.progress?.receivedBytes || 0,
+        totalBytes: current.progress?.totalBytes || 0,
+        phase: current.progress?.phase || 'Downloading...',
+        speed: current.progress?.speed || null,
+        eta: current.progress?.eta || null,
+        format: current.format,
+      };
+    } else if (!this.running && unfinished.length > 0) {
+      summary = {
+        isRunning: false,
+        isPaused: true,
+        awaitingReconnect: Boolean(this.awaitingReconnect),
+        pendingCount: unfinished.length,
+        playlistId: current?.playlistId || null,
+        status: 'paused',
+        currentIndex: completed + 1,
+        total: Math.max(unfinished.length, total),
+        completed,
+        failed,
+        queuedCount: unfinished.length,
+        activeItemId: current?.itemId || null,
+        activeItemTitle: current?.title || null,
+        itemPct: 0,
+        receivedBytes: 0,
+        totalBytes: 0,
+        phase: this.awaitingReconnect
+          ? 'Waiting for Home Sidecar...'
+          : 'Queue paused — ready to resume',
+        speed: null,
+        eta: null,
+        format: current?.format || 'mp4',
+      };
+    }
 
     this.callbacks.onQueueChange?.(snapshot, summary);
   }
@@ -116,38 +249,103 @@ export class UnifiedSidecarQueue {
   }
 
   isPaused() {
-    return this.paused;
+    return this.paused || (!this.running && this.getPendingCount() > 0);
   }
 
   pause() {
-    if (!this.running) return;
-    this.paused = true;
-    this._emit();
+    if (this.running) {
+      this.paused = true;
+      this._persistQueue();
+      this._emit();
+    }
   }
 
   resume() {
+    if (!this.running && this.getPendingCount() > 0) {
+      this.resumeQueue();
+      return;
+    }
     if (!this.paused) return;
     this.paused = false;
+    this.awaitingReconnect = false;
     if (this._resumeResolver) {
       const resolve = this._resumeResolver;
       this._resumeResolver = null;
       resolve();
     }
+    this._persistQueue();
     this._emit();
   }
 
   /**
-   * Remove/cancel a single item from the queue by itemId (works for both 'queued' and active 'downloading' items).
+   * Flip all paused/error items back to 'queued' and start sequential downloading immediately.
+   */
+  resumeQueue({ silentPreflight = false } = {}) {
+    // Drop already-finished items, flip paused/error items back to 'queued'
+    this.queue = this.queue
+      .filter((e) => e && e.status !== 'done')
+      .map((e) => ({
+        ...e,
+        status: isUnfinishedStatus(e.status) ? 'queued' : e.status,
+        error: null,
+        _cancelledSingle: false,
+        progress: {
+          phase: 'Queued',
+          pct: 0,
+          speed: null,
+          eta: null,
+          receivedBytes: 0,
+          totalBytes: 0,
+        },
+      }));
+
+    if (this.queue.length === 0) {
+      this._persistQueue();
+      this._emit();
+      return { started: false, pendingCount: 0 };
+    }
+
+    this.paused = false;
+    this.awaitingReconnect = false;
+    this.clearAllRequested = false;
+    this.pauseRunnerRequested = false;
+    this._persistQueue();
+    this._emit();
+
+    if (this.running) {
+      if (this._resumeResolver) {
+        const resolve = this._resumeResolver;
+        this._resumeResolver = null;
+        resolve();
+      }
+      return { started: true, pendingCount: this.getPendingCount() };
+    }
+
+    this._runLoop({ silentPreflight });
+    return { started: true, pendingCount: this.getPendingCount() };
+  }
+
+  /**
+   * Remove/cancel a single item from the queue by itemId (works for queued, paused, error, and active items).
    */
   removeItem(itemId) {
     if (!itemId) return;
     const target = this.queue.find(
-      (e) => e.itemId === itemId && isActiveEntryStatus(e.status)
+      (e) => e.itemId === itemId && isUnfinishedStatus(e.status)
     );
     if (!target) return;
 
-    if (target.status === 'queued') {
+    if (
+      target.status === 'queued' ||
+      target.status === 'paused' ||
+      target.status === 'error'
+    ) {
       this.queue = this.queue.filter((e) => e !== target);
+      if (this.getPendingCount() === 0) {
+        this.awaitingReconnect = false;
+        this.paused = false;
+      }
+      this._persistQueue();
       this._emit();
       return;
     }
@@ -160,12 +358,14 @@ export class UnifiedSidecarQueue {
   }
 
   /**
-   * Cancel all active and queued downloads (already completed files remain safely saved offline).
+   * Explicitly clear/empty the entire saved download queue (only triggered when user chooses Clear Queue).
    */
-  cancelAll() {
-    this.cancelAllRequested = true;
+  clearQueue() {
+    this.clearAllRequested = true;
     this.paused = false;
-    this.queue = this.queue.filter((e) => e.status === 'done' || e.status === 'error');
+    this.awaitingReconnect = false;
+    this.queue = [];
+    this._persistQueue();
     if (this._resumeResolver) {
       const resolve = this._resumeResolver;
       this._resumeResolver = null;
@@ -177,13 +377,17 @@ export class UnifiedSidecarQueue {
     this._emit();
   }
 
-  // Alias for backward compatibility
+  cancelAll() {
+    this.clearQueue();
+  }
+
   cancel() {
-    this.cancelAll();
+    this.clearQueue();
   }
 
   /**
-   * Enqueue one or multiple YouTube items into the unified sequential Sidecar queue.
+   * Queue First, Check Sidecar Second:
+   * Synchronously appends & persists items to localStorage BEFORE probing the Home Sidecar.
    */
   async enqueue(
     itemsInput,
@@ -199,10 +403,11 @@ export class UnifiedSidecarQueue {
     const rawList = Array.isArray(itemsInput) ? itemsInput : [itemsInput];
     const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
 
-    // Reset finished session list when starting a fresh run
+    // Prune ONLY 'done' items from previous runs — NEVER wipe 'paused' or 'error' items!
     if (!this.running) {
-      this.queue = [];
-      this.cancelAllRequested = false;
+      this.queue = this.queue.filter((e) => e && e.status !== 'done');
+      this.clearAllRequested = false;
+      this.pauseRunnerRequested = false;
     }
 
     let alreadyQueuedEntry = null;
@@ -215,18 +420,32 @@ export class UnifiedSidecarQueue {
       if (item.isOfflineReady) continue;
 
       const existing = this.queue.find(
-        (e) => e.itemId === itemId && isActiveEntryStatus(e.status)
+        (e) => e.itemId === itemId && isUnfinishedStatus(e.status)
       );
       if (existing) {
-        alreadyQueuedEntry = existing;
+        // If it was paused or errored, refresh its format/quality and ready it to run
+        if (existing.status === 'paused' || existing.status === 'error') {
+          existing.format = cleanFormat;
+          existing.quality = quality;
+          existing.status = 'queued';
+          existing.error = null;
+          existing.progress = {
+            phase: 'Queued',
+            pct: 0,
+            speed: null,
+            eta: null,
+            receivedBytes: 0,
+            totalBytes: 0,
+          };
+          addedEntries.push(existing);
+        } else {
+          alreadyQueuedEntry = existing;
+        }
         continue;
       }
 
       const url = getExternalUrl(item);
       if (!url || item.sourceType !== 'youtube') continue;
-
-      // Clear any previous failed entry for the same itemId before re-queueing
-      this.queue = this.queue.filter((e) => e.itemId !== itemId);
 
       const entry = {
         itemId,
@@ -240,6 +459,7 @@ export class UnifiedSidecarQueue {
         quality,
         autoPlayOnComplete: Boolean(autoPlayOnComplete && rawList.length === 1),
         status: 'queued',
+        retryable: true,
         progress: {
           phase: 'Queued',
           pct: 0,
@@ -254,7 +474,30 @@ export class UnifiedSidecarQueue {
       addedEntries.push(entry);
     }
 
-    if (addedEntries.length === 0) {
+    // If user also had earlier paused items waiting, promote them to 'queued' so the whole queue attempts to run
+    if (!this.running && addedEntries.length > 0) {
+      for (const e of this.queue) {
+        if (e.status === 'paused') {
+          e.status = 'queued';
+          e.progress = {
+            phase: 'Queued',
+            pct: 0,
+            speed: null,
+            eta: null,
+            receivedBytes: 0,
+            totalBytes: 0,
+          };
+        }
+      }
+    }
+
+    // Step 1: Persist to localStorage IMMEDIATELY before any Sidecar network probe!
+    this._persistQueue();
+    this._emit();
+
+    const totalPending = this.getPendingCount();
+
+    if (addedEntries.length === 0 && totalPending === 0) {
       if (alreadyQueuedEntry && rawList.length === 1 && !silentToast) {
         const snap = this.getSnapshot().find((e) => e.itemId === alreadyQueuedEntry.itemId);
         const pos = snap?.position || 1;
@@ -264,20 +507,49 @@ export class UnifiedSidecarQueue {
             : `Already in download queue (#${pos})`,
           'info'
         );
-        return { started: this.running, added: 0, alreadyQueued: true, position: pos };
+        return {
+          persisted: true,
+          started: this.running,
+          added: 0,
+          totalPending,
+          alreadyQueued: true,
+          position: pos,
+        };
       }
-      return { started: this.running, added: 0, reason: 'nothing_to_download' };
+      return {
+        persisted: false,
+        started: this.running,
+        added: 0,
+        totalPending: 0,
+        reason: 'nothing_to_download',
+      };
     }
 
-    this._emit();
+    if (addedEntries.length === 0 && alreadyQueuedEntry && !silentToast) {
+      const snap = this.getSnapshot().find((e) => e.itemId === alreadyQueuedEntry.itemId);
+      const pos = snap?.position || 1;
+      if (this.running) {
+        this.callbacks.onToast?.(`Already in download queue (#${pos})`, 'info');
+        return {
+          persisted: true,
+          started: true,
+          added: 0,
+          totalPending,
+          alreadyQueued: true,
+          position: pos,
+        };
+      }
+    }
 
-    // If worker is ALREADY running, never interrupt it — just notify the user of the queue position!
+    // If worker is ALREADY actively running, never interrupt it — just notify position!
     if (this.running) {
       const snapshot = this.getSnapshot();
-      const firstAddedSnap = snapshot.find((e) => e.itemId === addedEntries[0].itemId);
-      const pos = firstAddedSnap?.position || snapshot.filter((e) => isActiveEntryStatus(e.status)).length;
+      const firstAddedSnap = addedEntries[0]
+        ? snapshot.find((e) => e.itemId === addedEntries[0].itemId)
+        : null;
+      const pos = firstAddedSnap?.position || totalPending;
 
-      if (!silentToast) {
+      if (!silentToast && addedEntries.length > 0) {
         if (addedEntries.length === 1) {
           this.callbacks.onToast?.(`Added to download queue (#${pos})`, 'info');
         } else {
@@ -287,32 +559,54 @@ export class UnifiedSidecarQueue {
           );
         }
       }
-      return { started: true, added: addedEntries.length, position: pos };
+      return {
+        persisted: true,
+        started: true,
+        added: addedEntries.length,
+        totalPending,
+        position: pos,
+      };
     }
 
-    // Worker was idle -> kick off sequential queue loop (non-blocking to caller if desired, or return run promise)
-    if (!silentToast) {
-      if (addedEntries.length === 1) {
-        this.callbacks.onToast?.(
-          `Starting ${cleanFormat.toUpperCase()}${
-            cleanFormat === 'mp4' ? ` (${quality === 'max' ? 'Max HD' : quality})` : ''
-          } download via Home Sidecar...`,
-          'info'
-        );
-      } else {
-        this.callbacks.onToast?.(
-          `Queued ${addedEntries.length} lectures for sequential offline download`,
-          'info'
-        );
+    // Worker was idle -> start sequential loop (checks Sidecar health AFTER items are safely persisted!)
+    this._runLoop({ silentPreflight, silentStartToast: silentToast, newlyAddedCount: addedEntries.length });
+    return {
+      persisted: true,
+      started: true,
+      added: addedEntries.length,
+      totalPending,
+      position: 1,
+    };
+  }
+
+  _pauseAllUnfinishedForDisconnect(errorHint = null) {
+    let pausedCount = 0;
+    for (const entry of this.queue) {
+      if (!entry || entry.status === 'done') continue;
+      pausedCount += 1;
+      if (entry.status !== 'error') {
+        entry.status = 'paused';
       }
+      if (errorHint && entry.itemId === this.currentEntryId) {
+        entry.error = errorHint;
+      }
+      entry.progress = {
+        phase: 'Waiting for Home Sidecar...',
+        pct: entry.progress?.pct || 0,
+        speed: null,
+        eta: null,
+        receivedBytes: 0,
+        totalBytes: 0,
+      };
     }
-
-    this._runLoop({ silentPreflight });
-    return { started: true, added: addedEntries.length, position: 1 };
+    this.paused = true;
+    this.awaitingReconnect = pausedCount > 0;
+    this._persistQueue();
+    return pausedCount;
   }
 
   async _waitIfPaused(signal) {
-    while (this.paused && !signal.aborted && !this.cancelAllRequested) {
+    while (this.paused && !signal.aborted && !this.clearAllRequested) {
       await new Promise((resolve) => {
         this._resumeResolver = resolve;
       });
@@ -320,7 +614,7 @@ export class UnifiedSidecarQueue {
   }
 
   async _sleepOneSecond(signal) {
-    if (signal.aborted || this.cancelAllRequested) return;
+    if (signal.aborted || this.clearAllRequested) return;
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         signal.removeEventListener('abort', onAbort);
@@ -334,50 +628,91 @@ export class UnifiedSidecarQueue {
     });
   }
 
-  async _runCountdown({ totalSeconds, signal, stopIfQueueEmpty = false, onTick }) {
+  async _runCountdown({ totalSeconds, signal, onTick }) {
     for (let remaining = totalSeconds; remaining > 0; remaining--) {
       await this._waitIfPaused(signal);
-      if (signal.aborted || this.cancelAllRequested) return false;
-      if (stopIfQueueEmpty && !this.queue.some((e) => e.status === 'queued')) {
-        return true;
-      }
+      if (signal.aborted || this.clearAllRequested) return false;
       onTick?.(remaining);
       await this._sleepOneSecond(signal);
-      if (signal.aborted || this.cancelAllRequested) return false;
+      if (signal.aborted || this.clearAllRequested) return false;
     }
-    return !signal.aborted && !this.cancelAllRequested;
+    return !signal.aborted && !this.clearAllRequested;
   }
 
-  async _runLoop({ silentPreflight = false } = {}) {
+  async _runLoop({
+    silentPreflight = false,
+    silentStartToast = false,
+    newlyAddedCount = 0,
+  } = {}) {
     if (this.running) return;
     this.running = true;
     this.paused = false;
-    this.cancelAllRequested = false;
+    this.clearAllRequested = false;
+    this.pauseRunnerRequested = false;
+    this._emit();
 
     const cfg = this.callbacks.getSidecarConfig?.() || {};
     const sidecarUrl = cfg.sidecarUrl;
     const sidecarApiKey = cfg.sidecarApiKey;
 
-    // Step 1: Pre-flight health check (1.5s timeout)
-    const health = await checkSidecarHealth(sidecarUrl, sidecarApiKey, 1500);
+    // Step 1: Pre-flight health check (3.5s timeout for Tailscale DERP wakeup)
+    const health = await checkSidecarHealth(sidecarUrl, sidecarApiKey, 3500);
     if (!health.ok) {
-      const msg =
-        health.status === 'unauthorized'
-          ? 'Home Sidecar rejected API key — check Settings'
-          : 'Home Sidecar is offline — connect Tailscale or start your PC sidecar';
-      this.queue = [];
+      const savedCount = this._pauseAllUnfinishedForDisconnect();
       this.running = false;
       this._emit();
+
       if (!silentPreflight) {
-        this.callbacks.onPreflightFailed?.(msg, health);
+        const msg =
+          health.status === 'unconfigured'
+            ? `Configure Home Sidecar URL & API key in Settings — saved ${savedCount} item${
+                savedCount === 1 ? '' : 's'
+              } to your download queue.`
+            : health.status === 'unauthorized'
+            ? `Sidecar rejected API key — saved ${savedCount} item${
+                savedCount === 1 ? '' : 's'
+              } to your download queue. Check Settings to resume.`
+            : `Sidecar offline — saved ${savedCount} item${
+                savedCount === 1 ? '' : 's'
+              } to your download queue. Will prompt to resume when back online.`;
+        this.callbacks.onSidecarDisconnected?.({
+          count: savedCount,
+          status: health.status,
+          reason: 'preflight_offline',
+          message: msg,
+        });
       }
       return;
     }
 
+    // Sidecar is confirmed online!
+    this.awaitingReconnect = false;
+    this.callbacks.onSidecarConnected?.();
+
+    if (!silentStartToast && newlyAddedCount > 0) {
+      const first = this.queue.find((e) => e.status === 'queued');
+      if (newlyAddedCount === 1 && first) {
+        this.callbacks.onToast?.(
+          `Starting ${first.format.toUpperCase()}${
+            first.format === 'mp4'
+              ? ` (${first.quality === 'max' ? 'Max HD' : first.quality})`
+              : ''
+          } download via Home Sidecar...`,
+          'info'
+        );
+      } else {
+        this.callbacks.onToast?.(
+          `Downloading ${this.getPendingCount()} queued lectures via Home Sidecar...`,
+          'info'
+        );
+      }
+    }
+
     let processedCount = 0;
+    let pausedDueToDisconnect = false;
 
     try {
-      while (!this.cancelAllRequested) {
+      while (!this.clearAllRequested && !pausedDueToDisconnect) {
         const entry = this.queue.find((e) => e.status === 'queued');
         if (!entry) break;
 
@@ -386,9 +721,10 @@ export class UnifiedSidecarQueue {
         this.currentEntryId = entry.itemId;
 
         await this._waitIfPaused(signal);
-        if (this.cancelAllRequested) break;
+        if (this.clearAllRequested) break;
         if (entry._cancelledSingle || signal.aborted) {
           this.queue = this.queue.filter((e) => e !== entry);
+          this._persistQueue();
           this._emit();
           continue;
         }
@@ -401,6 +737,7 @@ export class UnifiedSidecarQueue {
           );
           if (existingDisk?.blob) {
             entry.status = 'done';
+            entry.error = null;
             entry.progress = {
               phase: 'Bound from Folder',
               pct: 100,
@@ -409,6 +746,7 @@ export class UnifiedSidecarQueue {
               receivedBytes: existingDisk.sizeBytes,
               totalBytes: existingDisk.sizeBytes,
             };
+            this._persistQueue();
             this.callbacks.onItemComplete?.(
               entry,
               {
@@ -432,6 +770,8 @@ export class UnifiedSidecarQueue {
           (await hasMediaFile(entry.localBlobId).catch(() => false))
         ) {
           entry.status = 'done';
+          entry.error = null;
+          this._persistQueue();
           this.callbacks.onItemComplete?.(
             entry,
             {
@@ -450,12 +790,16 @@ export class UnifiedSidecarQueue {
         if (!getActiveFolderHandle() && typeof this.callbacks.checkStorageCap === 'function') {
           const capCheck = await this.callbacks.checkStorageCap();
           if (!capCheck?.ok) {
+            // Pause remaining items non-destructively instead of discarding them!
+            for (const q of this.queue) {
+              if (q.status === 'queued') q.status = 'paused';
+            }
+            this.paused = true;
+            this._persistQueue();
             this.callbacks.onStorageCapReached?.(
-              capCheck?.message || 'Storage cap reached — paused remaining downloads'
+              capCheck?.message ||
+                'Storage cap reached — paused remaining items in your queue (link a Device Folder or free space to resume).'
             );
-            // Clear remaining queued items cleanly so UI isn't stuck
-            this.queue = this.queue.filter((e) => e.status !== 'queued');
-            this._emit();
             break;
           }
         }
@@ -468,8 +812,9 @@ export class UnifiedSidecarQueue {
         let itemSucceeded = false;
         let retry429Count = 0;
 
-        while (!this.cancelAllRequested && !signal.aborted) {
+        while (!this.clearAllRequested && !signal.aborted) {
           entry.status = 'downloading';
+          entry.error = null;
           entry.progress = {
             phase: 'Starting yt-dlp...',
             pct: 0,
@@ -478,6 +823,7 @@ export class UnifiedSidecarQueue {
             receivedBytes: 0,
             totalBytes: 0,
           };
+          this._persistQueue();
           this._emit();
 
           try {
@@ -504,7 +850,7 @@ export class UnifiedSidecarQueue {
               },
             });
 
-            if (signal.aborted || this.cancelAllRequested) break;
+            if (signal.aborted || this.clearAllRequested) break;
 
             entry.progress = {
               phase: 'Saving to device...',
@@ -558,6 +904,7 @@ export class UnifiedSidecarQueue {
             processedCount += 1;
             itemSucceeded = true;
             entry.status = 'done';
+            entry.error = null;
             entry.progress = {
               phase: 'Saved',
               pct: 100,
@@ -566,6 +913,7 @@ export class UnifiedSidecarQueue {
               receivedBytes: result.sizeBytes,
               totalBytes: result.sizeBytes,
             };
+            this._persistQueue();
 
             const hasPlaceholderTitle =
               !entry.title || /^Lecture \(|^Loading /i.test(String(entry.title).trim());
@@ -596,7 +944,12 @@ export class UnifiedSidecarQueue {
             this._emit();
             break;
           } catch (err) {
-            if (this.cancelAllRequested || entry._cancelledSingle || signal.aborted || err?.name === 'AbortError') {
+            if (
+              this.clearAllRequested ||
+              entry._cancelledSingle ||
+              signal.aborted ||
+              err?.name === 'AbortError'
+            ) {
               break;
             }
 
@@ -626,9 +979,48 @@ export class UnifiedSidecarQueue {
               continue;
             }
 
+            // Determine whether Sidecar disconnected/dropped OR if only this single YouTube video failed
+            let sidecarDropped = Boolean(err?.isSidecarDisconnect);
+            if (!sidecarDropped) {
+              const probe = await checkSidecarHealth(
+                liveCfg.sidecarUrl || sidecarUrl,
+                liveCfg.sidecarApiKey || sidecarApiKey,
+                3000
+              );
+              if (!probe.ok) sidecarDropped = true;
+            }
+
+            if (sidecarDropped) {
+              // Non-destructive disconnect pause: keep current + ALL remaining items saved!
+              entry.status = 'paused';
+              entry.retryable = true;
+              const savedCount = this._pauseAllUnfinishedForDisconnect(err?.message || null);
+              pausedDueToDisconnect = true;
+              this.callbacks.onSidecarDisconnected?.({
+                count: savedCount,
+                status: 'offline',
+                reason: 'mid_download_disconnect',
+                message: `Sidecar offline — saved ${savedCount} item${
+                  savedCount === 1 ? '' : 's'
+                } to your download queue. Will prompt to resume when back online.`,
+              });
+              break;
+            }
+
+            // Sidecar is still online -> mark only this item as 'error' (persisted with retry flag) and continue queue
             processedCount += 1;
             entry.status = 'error';
+            entry.retryable = true;
             entry.error = err?.message || 'Sidecar extraction failed';
+            entry.progress = {
+              phase: 'Failed — tap Resume to retry',
+              pct: 0,
+              speed: null,
+              eta: null,
+              receivedBytes: 0,
+              totalBytes: 0,
+            };
+            this._persistQueue();
             this.callbacks.onItemError?.(entry, entry.error);
             this._emit();
             break;
@@ -637,11 +1029,12 @@ export class UnifiedSidecarQueue {
 
         if (entry._cancelledSingle) {
           this.queue = this.queue.filter((e) => e !== entry);
+          this._persistQueue();
           this._emit();
           continue;
         }
 
-        if (this.cancelAllRequested) break;
+        if (this.clearAllRequested || pausedDueToDisconnect) break;
 
         // Randomized 15–35s pacing cooldown ONLY when another queued item is waiting next
         const nextQueued = this.queue.find((e) => e.status === 'queued');
@@ -655,7 +1048,6 @@ export class UnifiedSidecarQueue {
           const finishedCooldown = await this._runCountdown({
             totalSeconds: cooldownSec,
             signal: cooldownAbort.signal,
-            stopIfQueueEmpty: false,
             onTick: (secLeft) => {
               nextQueued.status = 'cooldown';
               nextQueued.progress = {
@@ -672,12 +1064,12 @@ export class UnifiedSidecarQueue {
 
           if (nextQueued._cancelledSingle) {
             this.queue = this.queue.filter((e) => e !== nextQueued);
+            this._persistQueue();
             this._emit();
             continue;
           }
 
-          if (!finishedCooldown && this.cancelAllRequested) break;
-          // Transition nextQueued back to 'queued' so the top of the while-loop picks it up cleanly
+          if (!finishedCooldown && this.clearAllRequested) break;
           if (nextQueued.status === 'cooldown') {
             nextQueued.status = 'queued';
           }
@@ -686,21 +1078,32 @@ export class UnifiedSidecarQueue {
     } finally {
       const totalDone = this.queue.filter((e) => e.status === 'done').length;
       const totalErr = this.queue.filter((e) => e.status === 'error').length;
-      const wasCancelledAll = this.cancelAllRequested;
+      const wasClearedAll = this.clearAllRequested;
 
       this.running = false;
-      this.paused = false;
       this.currentItemAbort = null;
       this.currentEntryId = null;
       this._resumeResolver = null;
-      this.queue = [];
+
+      // Keep any unfinished ('paused', 'queued', 'error') items intact; prune only 'done' items!
+      this.queue = this.queue.filter((e) => e && e.status !== 'done');
+      if (this.queue.length === 0) {
+        this.paused = false;
+        this.awaitingReconnect = false;
+      } else {
+        this.paused = true;
+      }
+      this._persistQueue();
       this._emit();
 
-      this.callbacks.onBatchFinished?.({
-        completed: totalDone,
-        failed: totalErr,
-        cancelled: wasCancelledAll,
-      });
+      if (!pausedDueToDisconnect) {
+        this.callbacks.onBatchFinished?.({
+          completed: totalDone,
+          failed: totalErr,
+          remaining: this.queue.length,
+          cancelled: wasClearedAll,
+        });
+      }
     }
   }
 }

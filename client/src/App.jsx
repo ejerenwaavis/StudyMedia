@@ -31,6 +31,7 @@ import {
   FolderOpen,
   FolderCheck,
   Cloud,
+  Server,
 } from 'lucide-react';
 import VideoPlayer from './components/VideoPlayer';
 import QueuePanel from './components/QueuePanel';
@@ -91,6 +92,7 @@ import {
   migrateIndexedDbItemToFolder,
 } from './storage/folderStorage';
 import {
+  checkSidecarHealth,
   extractViaSidecar,
   generateDubViaSidecar,
   enqueueDubViaSidecar,
@@ -573,6 +575,9 @@ export default function App() {
   if (!playlistDownloaderRef.current) {
     playlistDownloaderRef.current = new UnifiedSidecarQueue();
   }
+  const [resumeQueuePromptCount, setResumeQueuePromptCount] = useState(0);
+  const sidecarWasOfflineRef = useRef(playlistDownloaderRef.current.isAwaitingReconnect());
+  const resumePromptDismissedRef = useRef(false);
 
   const [isRefreshingApp, setIsRefreshingApp] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -1958,6 +1963,19 @@ export default function App() {
     onPreflightFailed: (message) => {
       showNotice(message, 'error');
     },
+    onSidecarDisconnected: ({ message }) => {
+      sidecarWasOfflineRef.current = true;
+      resumePromptDismissedRef.current = false;
+      setResumeQueuePromptCount(0);
+      if (message) {
+        showNotice(message, 'info');
+      }
+    },
+    onSidecarConnected: () => {
+      sidecarWasOfflineRef.current = false;
+      resumePromptDismissedRef.current = false;
+      setResumeQueuePromptCount(0);
+    },
     onToast: (message, type = 'info') => {
       showNotice(message, type);
     },
@@ -2013,6 +2031,11 @@ export default function App() {
     },
   });
 
+  // Hydrate persisted download queue from localStorage (`studymedia_download_queue`) immediately on startup
+  useEffect(() => {
+    playlistDownloaderRef.current.syncInitialState();
+  }, []);
+
   // Derive active single-player extraction indicators directly from the unified queue
   const activeQueueEntryForPlayer = useMemo(() => {
     if (!activeItemId) return null;
@@ -2046,13 +2069,13 @@ export default function App() {
     };
   }, [activeQueueEntryForPlayer]);
 
-  // Clicking "Sidecar" on any item ALWAYS auto-queues sequentially without interrupting active downloads!
+  // Queue First, Check Sidecar Second: ALWAYS save items to persistent downloadQueue BEFORE checking Sidecar!
   const handleFetchViaSidecar = useCallback(
     async (targetItem, format = 'mp4', qualityOverride = null) => {
       const url = getExternalUrl(targetItem);
-      if (!url || !sidecarConfigured) {
-        showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
-        return;
+      if (!url) {
+        showNotice('No valid lecture URL found to download.', 'error');
+        return { persisted: false };
       }
 
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
@@ -2064,27 +2087,29 @@ export default function App() {
         return next;
       });
 
-      await playlistDownloaderRef.current.enqueue(targetItem, {
+      return await playlistDownloaderRef.current.enqueue(targetItem, {
         playlistId: activePlaylist.id,
         format,
         quality: effectiveQuality,
         autoPlayOnComplete: activeItemIdRef.current === targetItem.id,
       });
     },
-    [sidecarConfigured, videoQuality, activePlaylist.id, showNotice]
+    [videoQuality, activePlaylist.id, showNotice]
   );
 
   const handleCancelQueuedDownload = useCallback((itemId) => {
     playlistDownloaderRef.current.removeItem(itemId);
-  }, []);
+    const remaining = playlistDownloaderRef.current.getPendingCount();
+    if (remaining === 0) {
+      setResumeQueuePromptCount(0);
+    } else if (resumeQueuePromptCount > 0) {
+      setResumeQueuePromptCount(remaining);
+    }
+  }, [resumeQueuePromptCount]);
 
   const handleStartPlaylistDownload = useCallback(
     async (playlist, format = 'mp4', qualityOverride = null) => {
-      if (!playlist) return;
-      if (!sidecarConfigured) {
-        showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
-        return;
-      }
+      if (!playlist) return { persisted: false };
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
       const res = await playlistDownloaderRef.current.enqueue(playlist.items || [], {
         playlistId: playlist.id,
@@ -2094,30 +2119,40 @@ export default function App() {
       if (res?.reason === 'nothing_to_download' && res?.added === 0) {
         showNotice('All eligible lectures in this playlist are already Offline Ready or queued!', 'info');
       }
+      return res;
     },
-    [sidecarConfigured, videoQuality, showNotice]
+    [videoQuality, showNotice]
   );
 
   const handleBulkDownloadSelected = useCallback(
     async (selectedList, format = 'mp4', qualityOverride = null) => {
-      if (!Array.isArray(selectedList) || selectedList.length === 0) return;
-      if (!sidecarConfigured) {
-        showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
-        return;
+      if (!Array.isArray(selectedList) || selectedList.length === 0) {
+        return { persisted: false };
       }
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
-      await playlistDownloaderRef.current.enqueue(selectedList, {
+      const res = await playlistDownloaderRef.current.enqueue(selectedList, {
         playlistId: activePlaylist.id,
         format,
         quality: effectiveQuality,
       });
+      if (res?.reason === 'nothing_to_download' && res?.added === 0) {
+        showNotice('Selected lectures are already Offline Ready or in your download queue.', 'info');
+      }
+      return res;
     },
-    [sidecarConfigured, videoQuality, activePlaylist.id, showNotice]
+    [videoQuality, activePlaylist.id, showNotice]
   );
 
   const handleTogglePausePlaylistDownload = useCallback(() => {
     const downloader = playlistDownloaderRef.current;
-    if (!downloader.isRunning()) return;
+    if (!downloader.isRunning()) {
+      if (downloader.hasPausedOrPendingItems()) {
+        setResumeQueuePromptCount(0);
+        resumePromptDismissedRef.current = false;
+        downloader.resumeQueue();
+      }
+      return;
+    }
     if (downloader.isPaused()) {
       downloader.resume();
     } else {
@@ -2125,9 +2160,101 @@ export default function App() {
     }
   }, []);
 
+  const handleResumeDownloadQueue = useCallback(() => {
+    setResumeQueuePromptCount(0);
+    resumePromptDismissedRef.current = false;
+    playlistDownloaderRef.current.resumeQueue();
+  }, []);
+
+  const handleClearDownloadQueue = useCallback(() => {
+    setResumeQueuePromptCount(0);
+    resumePromptDismissedRef.current = false;
+    sidecarWasOfflineRef.current = false;
+    playlistDownloaderRef.current.clearQueue();
+    showNotice('Cleared saved download queue.', 'info');
+  }, [showNotice]);
+
   const handleCancelPlaylistDownload = useCallback(() => {
+    setResumeQueuePromptCount(0);
+    resumePromptDismissedRef.current = false;
+    sidecarWasOfflineRef.current = false;
     playlistDownloaderRef.current.cancelAll();
   }, []);
+
+  // Reconnect Detection: When paused/pending items exist in downloadQueue, poll checkSidecarHealth()
+  // every 12s (and immediately on focus/online/visibilitychange) to prompt "Resume Queue?" on Offline -> Online
+  const pausedPendingCount =
+    batchDownload && !batchDownload.isRunning ? batchDownload.pendingCount || 0 : 0;
+
+  useEffect(() => {
+    if (pausedPendingCount <= 0) {
+      setResumeQueuePromptCount(0);
+      return undefined;
+    }
+    if (!sidecarConfigured) {
+      sidecarWasOfflineRef.current = true;
+      setResumeQueuePromptCount(0);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let probeInFlight = false;
+
+    const probeSidecarReconnect = async () => {
+      if (cancelled || probeInFlight) return;
+      if (playlistDownloaderRef.current.isRunning()) return;
+      const currentPending = playlistDownloaderRef.current.getPendingCount();
+      if (currentPending <= 0) {
+        setResumeQueuePromptCount(0);
+        return;
+      }
+
+      probeInFlight = true;
+      try {
+        const res = await checkSidecarHealth(sidecarUrl, sidecarApiKey, 3500);
+        if (cancelled || playlistDownloaderRef.current.isRunning()) return;
+
+        if (!res.ok) {
+          sidecarWasOfflineRef.current = true;
+          resumePromptDismissedRef.current = false;
+          setResumeQueuePromptCount(0);
+          return;
+        }
+
+        // Sidecar transitioned Offline -> Online while paused/pending items exist!
+        if (sidecarWasOfflineRef.current && !resumePromptDismissedRef.current) {
+          sidecarWasOfflineRef.current = false;
+          const latestPending = playlistDownloaderRef.current.getPendingCount();
+          if (latestPending > 0) {
+            setResumeQueuePromptCount(latestPending);
+          }
+        }
+      } finally {
+        probeInFlight = false;
+      }
+    };
+
+    probeSidecarReconnect();
+    const intervalId = setInterval(probeSidecarReconnect, 12000);
+    const onFocusOrOnline = () => probeSidecarReconnect();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        probeSidecarReconnect();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [pausedPendingCount, sidecarConfigured, sidecarUrl, sidecarApiKey]);
 
   // --- Live YouTube Playlist Sync (Safe Merge + Orientation Matching + Storage-Safe Auto-Download) ---
   const handleSyncYouTubePlaylist = useCallback(
@@ -3686,6 +3813,8 @@ export default function App() {
     onStartPlaylistDownload: handleStartPlaylistDownload,
     onTogglePausePlaylistDownload: handleTogglePausePlaylistDownload,
     onCancelPlaylistDownload: handleCancelPlaylistDownload,
+    onResumeDownloadQueue: handleResumeDownloadQueue,
+    onClearDownloadQueue: handleClearDownloadQueue,
     onBulkDownloadSelected: handleBulkDownloadSelected,
     onBulkSaveToFolder: handleBulkSaveToFolder,
     onBulkSaveToCloud: handleBulkSaveToCloud,
@@ -4457,6 +4586,59 @@ export default function App() {
         </div>
       )}
 
+      {/* Sidecar Back Online — Resume Queue? Prompt Modal/Banner */}
+      {resumeQueuePromptCount > 0 && (
+        <div className="fixed inset-x-4 bottom-24 z-50 mx-auto max-w-md sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-[26rem]">
+          <div className="rounded-2xl border border-emerald-500/45 bg-obsidian-900/95 p-4 shadow-2xl ring-1 ring-emerald-500/20 backdrop-blur-md">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35">
+                <Server className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="inline-block h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]" />
+                  <p className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                    Sidecar Connected
+                  </p>
+                </div>
+                <p className="mt-1 text-sm font-semibold leading-snug text-white">
+                  Home Sidecar is back online. Resume your download queue ({resumeQueuePromptCount}{' '}
+                  {resumeQueuePromptCount === 1 ? 'item' : 'items'})?
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3.5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleClearDownloadQueue}
+                className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20"
+              >
+                Clear Queue
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  resumePromptDismissedRef.current = true;
+                  setResumeQueuePromptCount(0);
+                }}
+                className="rounded-xl border border-zinc-700 bg-zinc-800/80 px-3 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-zinc-700"
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                onClick={handleResumeDownloadQueue}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-black shadow-sm transition hover:bg-emerald-400"
+              >
+                <Play className="h-3.5 w-3.5 fill-black" />
+                Resume Queue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Status Toast */}
       {statusToast && (
         <div
@@ -4515,6 +4697,10 @@ export default function App() {
           setWorkspaceId(next.workspaceId);
           setSidecarUrl(next.sidecarUrl || '');
           setSidecarApiKey(next.sidecarApiKey || '');
+          if (playlistDownloaderRef.current.hasPausedOrPendingItems()) {
+            sidecarWasOfflineRef.current = true;
+            resumePromptDismissedRef.current = false;
+          }
           if (next.videoQuality) setVideoQuality(normalizeVideoQuality(next.videoQuality));
           setFallbackConverterUrl(next.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL);
           syncSettingsToServer({
