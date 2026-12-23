@@ -170,6 +170,15 @@ export async function checkSidecarHealth(sidecarUrl, apiKey, timeoutMs = 3500) {
       return { ok: false, status: 'offline', error: `Sidecar responded with HTTP ${res.status}` };
     }
     const data = await res.json().catch(() => ({}));
+    if (data?.status === 'ok' && data?.draining) {
+      return {
+        ok: false,
+        status: 'draining',
+        draining: true,
+        error: 'Home Sidecar is restarting for maintenance',
+        data,
+      };
+    }
     if (data?.status === 'ok') {
       return { ok: true, status: 'online', data };
     }
@@ -228,7 +237,12 @@ async function readErrorMessage(res, fallback) {
  * 2) Poll GET /extract/status/:jobId every 1000ms for live yt-dlp progress
  * 3) Stream GET /extract/download/:jobId into a Blob with live transfer progress
  */
-export async function extractViaSidecar({
+/**
+ * Lane 1 (Producer): Start an async extraction job on the Home Sidecar and poll live yt-dlp progress
+ * until state === 'ready'. The finished file stays staged on the PC (sidecar/staged/) until the client
+ * transfers it (Lane 2) and acknowledges via DELETE /extract/ack/:jobId.
+ */
+export async function waitForSidecarJob({
   baseUrl,
   apiKey,
   url,
@@ -288,13 +302,27 @@ export async function extractViaSidecar({
   }
 
   if (!startRes.ok) {
-    const errMsg = await readErrorMessage(
-      startRes,
-      `Failed to start extraction (HTTP ${startRes.status})`
-    );
+    let errBody = null;
+    try {
+      errBody = await startRes.json();
+    } catch {
+      // ignore non-JSON error
+    }
+    const errMsg = errBody?.error || `Failed to start extraction (HTTP ${startRes.status})`;
     const err = new Error(errMsg);
+    if (errBody?.code) err.code = errBody.code;
     if (startRes.status === 429) err.isRateLimit429 = true;
-    if (startRes.status === 502 || startRes.status === 503 || startRes.status === 504) {
+    if (errBody?.code === 'SIDE_CAR_DRAINING') {
+      err.isDraining = true;
+      err.isSidecarDisconnect = true;
+    }
+    if (errBody?.code === 'STAGING_FULL') {
+      err.isStagingFull = true;
+    }
+    if (
+      !err.isStagingFull &&
+      (startRes.status === 502 || startRes.status === 503 || startRes.status === 504)
+    ) {
       err.isSidecarDisconnect = true;
     }
     throw err;
@@ -320,6 +348,7 @@ export async function extractViaSidecar({
   let readyResolution = null;
   let readyTitle = null;
   let hasReadySubtitles = false;
+  let readySubtitleMeta = [];
 
   while (true) {
     try {
@@ -431,10 +460,151 @@ export async function extractViaSidecar({
       readyResolution = status.resolution || null;
       readyTitle = status.title || null;
       hasReadySubtitles = Array.isArray(status.subtitles) && status.subtitles.length > 0;
+      readySubtitleMeta = Array.isArray(status.subtitles) ? status.subtitles : [];
       break;
     }
   }
 
+  return {
+    cleanUrl,
+    resolvedKey,
+    jobId,
+    readyFileSize,
+    readyResolution,
+    readyTitle,
+    hasReadySubtitles,
+    readySubtitleMeta,
+  };
+}
+
+/**
+ * Lane 2 helper: fetch the staged WebVTT caption tracks for a ready job.
+ */
+export async function fetchStagedSubtitles({ baseUrl, apiKey, jobId, signal }) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  try {
+    const subRes = await fetch(`${cleanUrl}/extract/subtitles/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(resolvedKey),
+      signal,
+    });
+    if (subRes.ok) {
+      const subData = await subRes.json().catch(() => ({}));
+      if (Array.isArray(subData?.subtitles)) return subData.subtitles;
+    }
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    // Never block video download if subtitle fetch fails
+  }
+  return [];
+}
+
+/**
+ * Lane 2 helper: open the staged file stream (keep=1 -> file stays staged until acknowledged).
+ * Returns { res, mimeType, totalBytes, title, resolution }.
+ */
+export async function openStagedDownload({ baseUrl, apiKey, jobId, format = 'mp4', signal }) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+
+  let dlRes;
+  try {
+    dlRes = await fetch(`${cleanUrl}/extract/download/${encodeURIComponent(jobId)}?keep=1`, {
+      method: 'GET',
+      headers: buildAuthHeaders(resolvedKey),
+      signal,
+    });
+  } catch (netErr) {
+    if (signal?.aborted || netErr?.name === 'AbortError') throw netErr;
+    const err = new Error('Connection dropped while saving file from Home Sidecar.');
+    err.isSidecarDisconnect = true;
+    throw err;
+  }
+
+  if (dlRes.status === 401 || dlRes.status === 403) {
+    const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
+    err.isSidecarDisconnect = true;
+    throw err;
+  }
+  if (!dlRes.ok) {
+    const err = new Error(
+      await readErrorMessage(dlRes, `Failed to download staged file (HTTP ${dlRes.status})`)
+    );
+    if (dlRes.status === 404 || dlRes.status === 409) err.isStagedGone = true;
+    else if (dlRes.status >= 500) err.isSidecarDisconnect = true;
+    throw err;
+  }
+
+  let title = null;
+  const rawHeaderTitle = dlRes.headers.get('x-media-title');
+  if (rawHeaderTitle) {
+    try {
+      title = decodeURIComponent(rawHeaderTitle).trim() || null;
+    } catch {
+      title = rawHeaderTitle.trim() || null;
+    }
+  }
+
+  return {
+    res: dlRes,
+    mimeType: dlRes.headers.get('content-type') || (format === 'mp3' ? 'audio/mpeg' : 'video/mp4'),
+    totalBytes: Number(dlRes.headers.get('content-length')) || 0,
+    title,
+    resolution: dlRes.headers.get('x-media-resolution') || null,
+  };
+}
+
+/**
+ * Lane 2 helper: tell the sidecar the file is safely on the device so it can free PC disk space.
+ */
+export async function ackStagedJob({ baseUrl, apiKey, jobId }) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  try {
+    const res = await fetch(`${cleanUrl}/extract/ack/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+      headers: buildAuthHeaders(resolvedKey),
+      keepalive: true,
+    });
+    return res.ok;
+  } catch {
+    return false; // sidecar's 60-minute TTL will clean up
+  }
+}
+
+/**
+ * Best-effort cancel/discard of a staged or running sidecar job.
+ */
+export function cancelSidecarJob({ baseUrl, apiKey, jobId }) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  return fetch(`${cleanUrl}/extract/cancel/${encodeURIComponent(jobId)}`, {
+    method: 'POST',
+    headers: buildAuthHeaders(resolvedKey),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+/**
+ * Legacy single-shot extraction (fetch + save in one blocking call, file removed from the PC after stream).
+ * The 2-lane UnifiedSidecarQueue uses waitForSidecarJob + openStagedDownload instead.
+ */
+export async function extractViaSidecar(opts) {
+  const { format = 'mp4', signal, onProgress } = opts;
+  const {
+    cleanUrl,
+    resolvedKey,
+    jobId,
+    readyFileSize,
+    readyResolution,
+    readyTitle,
+    hasReadySubtitles,
+  } = await waitForSidecarJob(opts);
   // Step 2b: Fetch extracted WebVTT caption tracks before /extract/download cleans up the job
   let subtitles = [];
   if (hasReadySubtitles && format !== 'mp3') {
@@ -469,7 +639,7 @@ export async function extractViaSidecar({
 
   let dlRes;
   try {
-    dlRes = await fetch(`${cleanUrl}/extract/download/${encodeURIComponent(jobId)}`, {
+    dlRes = await fetch(`${cleanUrl}/extract/download/${encodeURIComponent(jobId)}?keep=0`, {
       method: 'GET',
       headers: buildAuthHeaders(resolvedKey),
       signal,

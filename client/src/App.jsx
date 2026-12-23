@@ -88,6 +88,7 @@ import {
   saveDubToFolder,
   deleteMediaFromFolder,
   scanFolderInventory,
+  cleanupOrphanPartFiles,
   toSafeFileStem,
   migrateIndexedDbItemToFolder,
 } from './storage/folderStorage';
@@ -762,6 +763,9 @@ export default function App() {
   const bindFolderFilesToPlaylists = useCallback(async (handleOverride = null) => {
     const dir = handleOverride || getActiveFolderHandle();
     if (!dir) return 0;
+
+    // Startup orphan cleanup: delete leftover *.part staging files from interrupted writes
+    await cleanupOrphanPartFiles(dir).catch(() => 0);
 
     const inventory = await scanFolderInventory(dir);
     if (!inventory || inventory.size === 0) return 0;

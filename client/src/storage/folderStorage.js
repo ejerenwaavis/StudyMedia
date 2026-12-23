@@ -254,6 +254,260 @@ async function ensureWritableHandle(handleOverride = null) {
 }
 
 /**
+ * Write WebVTT caption tracks as {stem}.{lang}.vtt (best-effort, never fails the video save).
+ */
+async function writeSubtitlesToDir(dir, stem, subtitles) {
+  let savedSubsCount = 0;
+  if (!Array.isArray(subtitles)) return savedSubsCount;
+  for (const sub of subtitles) {
+    if (!sub || typeof sub.vtt !== 'string' || !sub.vtt.trim()) continue;
+    const safeLang =
+      String(sub.lang || 'en')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_') || 'en';
+    try {
+      const subHandle = await dir.getFileHandle(`${stem}.${safeLang}.vtt`, { create: true });
+      const subWritable = await subHandle.createWritable();
+      await subWritable.write(sub.vtt);
+      await subWritable.close();
+      savedSubsCount += 1;
+    } catch {
+      // Never fail the video save if a caption file couldn't be written
+    }
+  }
+  return savedSubsCount;
+}
+
+// Staging files currently being streamed (protected from orphan cleanup)
+const activePartFiles = new Set();
+
+async function removeEntryQuietly(dir, name) {
+  try {
+    await dir.removeEntry(name);
+  } catch {
+    // already gone / locked
+  }
+}
+
+/**
+ * Delete leftover `*.part` staging files (and Chrome `*.crswap` swap files) from interrupted writes
+ * in the linked Device Folder so a corrupted partial download is never bound as "Offline Ready".
+ */
+export async function cleanupOrphanPartFiles(handleOverride = null) {
+  const dir = handleOverride || activeFolderHandle;
+  if (!dir) return 0;
+  let removed = 0;
+  try {
+    const stale = [];
+    for await (const [name, entry] of dir.entries()) {
+      if (entry.kind !== 'file') continue;
+      if (/\.part$/i.test(name) || /\.crswap$/i.test(name)) {
+        if (!activePartFiles.has(name)) stale.push(name);
+      }
+    }
+    for (const name of stale) {
+      await removeEntryQuietly(dir, name);
+      removed += 1;
+    }
+  } catch {
+    // Permission lost or directory unreadable
+  }
+  return removed;
+}
+
+/**
+ * Atomic zero-RAM direct-to-disk streaming save:
+ * 1) streams response.body chunks into `{videoId}.{ext}.part` via FileSystemWritableFileStream
+ * 2) verifies bytesWritten > 0 and (when expectedBytes is known) bytesWritten === expectedBytes
+ * 3) atomically commits `.part` -> `{videoId}.{ext}` (FileSystemFileHandle.move(), copy+delete fallback)
+ * 4) on abort / disconnect / byte mismatch: aborts the writable and deletes the `.part` file immediately.
+ * Returns the committed disk-backed File plus folder metadata.
+ */
+export async function saveStreamToFolder(
+  videoId,
+  ext,
+  response,
+  expectedBytes = 0,
+  onProgress = null,
+  { signal = null, subtitles = [], mimeType = null } = {},
+  handleOverride = null
+) {
+  const dir = await ensureWritableHandle(handleOverride);
+  if (!dir) {
+    const err = new Error('Device Study Folder is not connected or writable.');
+    err.isFolderWriteError = true;
+    throw err;
+  }
+  if (!response?.body || typeof response.body.getReader !== 'function') {
+    const err = new Error('Streaming is not supported for this response.');
+    err.isFolderWriteError = true;
+    throw err;
+  }
+
+  const stem = toSafeFileStem(videoId);
+  const cleanExt = ext === 'mp3' ? 'mp3' : 'mp4';
+  const finalName = `${stem}.${cleanExt}`;
+  const partName = `${finalName}.part`;
+  const expected = Number(expectedBytes) > 0 ? Number(expectedBytes) : 0;
+
+  let partHandle;
+  let writable;
+  try {
+    partHandle = await dir.getFileHandle(partName, { create: true });
+    writable = await partHandle.createWritable({ keepExistingData: false });
+  } catch (openErr) {
+    const err = new Error(openErr?.message || 'Could not create staging file in Device Folder.');
+    err.isFolderWriteError = true;
+    throw err;
+  }
+  activePartFiles.add(partName);
+
+  const reader = response.body.getReader();
+  let bytesWritten = 0;
+  let closed = false;
+
+  const discardPart = async () => {
+    if (!closed) {
+      try {
+        await writable.abort();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
+    await removeEntryQuietly(dir, partName);
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Save cancelled');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (readErr) {
+        if (signal?.aborted || readErr?.name === 'AbortError') {
+          const abortErr = new Error('Save cancelled');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        const netErr = new Error('Connection dropped while saving file from Home Sidecar.');
+        netErr.isSidecarDisconnect = true;
+        throw netErr;
+      }
+      if (chunk.done) break;
+      if (chunk.value && chunk.value.byteLength > 0) {
+        try {
+          await writable.write(chunk.value);
+        } catch (writeErr) {
+          const err = new Error(writeErr?.message || 'Disk write failed in Device Folder.');
+          err.isFolderWriteError = true;
+          throw err;
+        }
+        bytesWritten += chunk.value.byteLength;
+        const pct = expected > 0 ? Math.min(100, Math.round((bytesWritten / expected) * 100)) : null;
+        onProgress?.({ bytesWritten, totalBytes: expected, pct });
+      }
+    }
+
+    if (bytesWritten <= 0) {
+      const err = new Error('Downloaded file was empty (0 bytes).');
+      err.isIntegrityError = true;
+      throw err;
+    }
+    if (expected > 0 && bytesWritten !== expected) {
+      const err = new Error(
+        `Incomplete download (${bytesWritten} of ${expected} bytes). Discarded corrupted file.`
+      );
+      err.isIntegrityError = true;
+      throw err;
+    }
+
+    try {
+      await writable.close();
+      closed = true;
+    } catch (closeErr) {
+      closed = true;
+      const err = new Error(closeErr?.message || 'Could not finalize file in Device Folder.');
+      err.isFolderWriteError = true;
+      throw err;
+    }
+
+    // Verify what actually landed on disk before committing
+    const stagedFile = await partHandle.getFile();
+    if (stagedFile.size !== bytesWritten) {
+      const err = new Error('On-disk size mismatch after write. Discarded corrupted file.');
+      err.isIntegrityError = true;
+      throw err;
+    }
+
+    // Atomic commit: .part -> final name
+    let committed = false;
+    if (typeof partHandle.move === 'function') {
+      try {
+        await partHandle.move(finalName);
+        committed = true;
+      } catch {
+        committed = false;
+      }
+    }
+    if (!committed) {
+      // Fallback: copy (disk-backed, no JS RAM) into the final file, then delete the .part
+      const finalHandle = await dir.getFileHandle(finalName, { create: true });
+      const finalWritable = await finalHandle.createWritable({ keepExistingData: false });
+      try {
+        await finalWritable.write(stagedFile);
+        await finalWritable.close();
+      } catch (copyErr) {
+        try {
+          await finalWritable.abort();
+        } catch {
+          // ignore
+        }
+        await removeEntryQuietly(dir, finalName);
+        const err = new Error(copyErr?.message || 'Could not commit file to Device Folder.');
+        err.isFolderWriteError = true;
+        throw err;
+      }
+      await removeEntryQuietly(dir, partName);
+    }
+
+    const finalHandle = await dir.getFileHandle(finalName);
+    const finalFile = await finalHandle.getFile();
+    if (finalFile.size !== bytesWritten) {
+      await removeEntryQuietly(dir, finalName);
+      const err = new Error('Committed file size mismatch. Discarded corrupted file.');
+      err.isIntegrityError = true;
+      throw err;
+    }
+
+    const savedSubsCount = await writeSubtitlesToDir(dir, stem, subtitles);
+
+    return {
+      file: finalFile,
+      localBlobId: `folder:${stem}`,
+      storageBackend: 'folder',
+      fileName: finalName,
+      sizeBytes: bytesWritten,
+      mimeType: cleanExt === 'mp3' ? 'audio/mpeg' : mimeType || 'video/mp4',
+      savedSubsCount,
+    };
+  } catch (err) {
+    await discardPart();
+    throw err;
+  } finally {
+    activePartFiles.delete(partName);
+  }
+}
+
+/**
  * Write extracted media ({videoId}.mp4 or {videoId}.mp3) and WebVTT captions ({videoId}.{lang}.vtt)
  * directly into the linked Device Folder on disk.
  */
@@ -566,6 +820,9 @@ export async function scanFolderInventory(handleOverride = null) {
   try {
     for await (const [name, entry] of dir.entries()) {
       if (entry.kind !== 'file') continue;
+
+      // 0) Ignore in-flight / orphaned staging files — never bind a partial download
+      if (/\.part$/i.test(name) || /\.crswap$/i.test(name)) continue;
 
       // 1) AI Dub: {stem}.dub.{lang}.mp3
       const dubMatch = name.match(/^(.+)\.dub\.([a-zA-Z0-9_-]+)\.mp3$/i);

@@ -20,7 +20,16 @@ const API_KEY = (process.env.API_KEY || '').trim();
 const YT_DLP_BIN = (process.env.YT_DLP_PATH || 'yt-dlp').trim();
 const FFMPEG_LOCATION = (process.env.FFMPEG_PATH || '').trim();
 const KOKORO_MODEL_DIR = (process.env.KOKORO_MODEL_DIR || path.join(__dirname, 'models')).trim();
-const MAX_CONCURRENT_JOBS = Number(process.env.MAX_CONCURRENT_JOBS) || 2;
+// Lane 1 (YouTube fetcher) is strictly sequential: exactly 1 active yt-dlp process at a time
+// so YouTube rate-limit safety is preserved. Finished files wait in the staging buffer.
+const MAX_CONCURRENT_JOBS = 1;
+const MAX_STAGED_JOBS = Number(process.env.MAX_STAGED_JOBS) || 3;
+const STAGED_TTL_MS = 60 * 60_000; // 60 minutes for unacknowledged staged files
+const WORK_DIR = path.join(__dirname, 'tmp'); // in-progress yt-dlp files (cleaned on startup)
+const STAGED_DIR = path.join(__dirname, 'staged'); // finished, atomically committed files
+fs.mkdirSync(WORK_DIR, { recursive: true });
+fs.mkdirSync(STAGED_DIR, { recursive: true });
+let draining = false;
 const MAX_FILESIZE = process.env.MAX_FILESIZE || '1.5G';
 const EXTRACT_TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS) || 900_000; // 15 minutes
 const DUB_TIMEOUT_MS = Number(process.env.DUB_TIMEOUT_MS) || 900_000; // 15 minutes
@@ -201,20 +210,102 @@ function isValidYouTubeUrl(input) {
 }
 
 function cleanupJobFiles(jobId) {
-  const tmpDir = os.tmpdir();
   const prefix = `studymedia-${jobId}`;
-  fs.readdir(tmpDir, (err, files) => {
-    if (err || !Array.isArray(files)) return;
-    for (const file of files) {
-      if (file.startsWith(prefix)) {
-        fs.unlink(path.join(tmpDir, file), () => {});
+  for (const dir of [WORK_DIR, STAGED_DIR]) {
+    fs.readdir(dir, (err, files) => {
+      if (err || !Array.isArray(files)) return;
+      for (const file of files) {
+        if (file.startsWith(prefix)) {
+          fs.unlink(path.join(dir, file), () => {});
+        }
+      }
+    });
+  }
+}
+
+function countStagedJobs() {
+  let n = 0;
+  for (const job of jobs.values()) {
+    if (job.state === 'ready') n += 1;
+  }
+  return n;
+}
+
+function writeFileAtomic(filePath, contents) {
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, contents, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+// Startup recovery: purge half-written yt-dlp temp files, keep valid completed staged files
+function recoverStorageOnStartup() {
+  try {
+    for (const f of fs.readdirSync(WORK_DIR)) {
+      fs.rmSync(path.join(WORK_DIR, f), { force: true, recursive: true });
+    }
+  } catch {
+    // ignore
+  }
+
+  let restored = 0;
+  try {
+    const entries = fs.readdirSync(STAGED_DIR);
+    for (const f of entries) {
+      if (f.endsWith('.tmp') || f.endsWith('.part') || f.endsWith('.ytdl')) {
+        fs.rmSync(path.join(STAGED_DIR, f), { force: true });
       }
     }
-  });
+    for (const f of fs.readdirSync(STAGED_DIR)) {
+      const m = /^studymedia-([a-f0-9]+)\.meta\.json$/.exec(f);
+      if (!m) continue;
+      const jobId = m[1];
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(STAGED_DIR, f), 'utf8'));
+        const mediaPath = path.join(STAGED_DIR, meta.fileName || '');
+        const stat = fs.existsSync(mediaPath) ? fs.statSync(mediaPath) : null;
+        if (!stat || stat.size <= 0 || (meta.fileSize && stat.size !== meta.fileSize)) {
+          throw new Error('incomplete staged media');
+        }
+        if (Date.now() - (meta.completedAt || 0) > STAGED_TTL_MS) throw new Error('expired');
+        jobs.set(jobId, {
+          id: jobId,
+          url: meta.url || '',
+          format: meta.format,
+          quality: meta.quality,
+          isAudio: meta.format === 'mp3',
+          title: meta.title || null,
+          state: 'ready',
+          percent: 100,
+          phase: 'Ready',
+          speed: null,
+          eta: null,
+          error: null,
+          rateLimited: false,
+          filePath: mediaPath,
+          fileSize: stat.size,
+          subtitles: Array.isArray(meta.subtitles) ? meta.subtitles : [],
+          resolution: meta.resolution || null,
+          createdAt: meta.completedAt || Date.now(),
+          updatedAt: Date.now(),
+          completedAt: meta.completedAt || Date.now(),
+          proc: null,
+          killTimer: null,
+          jobReleased: true,
+          downloading: false,
+        });
+        restored += 1;
+      } catch {
+        cleanupJobFiles(jobId);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (restored > 0) console.log(`[Startup] Restored ${restored} staged file(s) awaiting client download`);
 }
 
 function findJobOutputFile(jobId, preferredExt) {
-  const tmpDir = os.tmpdir();
+  const tmpDir = WORK_DIR;
   const expected = path.join(tmpDir, `studymedia-${jobId}.${preferredExt}`);
   if (fs.existsSync(expected)) return expected;
 
@@ -333,7 +424,7 @@ function formatSubtitleLabel(rawLang) {
 }
 
 function collectJobSubtitles(jobId) {
-  const tmpDir = os.tmpdir();
+  const tmpDir = WORK_DIR;
   const prefix = `studymedia-${jobId}.`;
   const subtitles = [];
   const seenLangs = new Set();
@@ -582,8 +673,8 @@ function startExtractionJob({
   const ext = isAudio ? 'mp3' : 'mp4';
   const safeQuality = normalizeQuality(quality);
   const jobId = crypto.randomBytes(8).toString('hex');
-  const outTemplate = path.join(os.tmpdir(), `studymedia-${jobId}.%(ext)s`);
-  const titleFilePath = path.join(os.tmpdir(), `studymedia-${jobId}.title.txt`);
+  const outTemplate = path.join(WORK_DIR, `studymedia-${jobId}.%(ext)s`);
+  const titleFilePath = path.join(WORK_DIR, `studymedia-${jobId}.title.txt`);
 
   const job = {
     id: jobId,
@@ -773,7 +864,42 @@ function startExtractionJob({
         // ignore title read failure
       }
 
-      job.filePath = foundFile;
+      // Atomic commit: rename finished media from tmp/ into staged/ and persist a metadata manifest
+      // so it survives a sidecar restart until the client acknowledges download completion.
+      let stagedPath = foundFile;
+      try {
+        const stagedName = path.basename(foundFile);
+        stagedPath = path.join(STAGED_DIR, stagedName);
+        fs.renameSync(foundFile, stagedPath);
+        writeFileAtomic(
+          path.join(STAGED_DIR, `studymedia-${jobId}.meta.json`),
+          JSON.stringify({
+            jobId,
+            url,
+            format: ext,
+            quality: safeQuality,
+            title: extractedTitle,
+            fileName: stagedName,
+            fileSize,
+            resolution: mediaProbe.resolution,
+            subtitles: extractedSubtitles,
+            completedAt: Date.now(),
+          })
+        );
+        // Clean up temporary .vtt / .title.txt files from tmp/ now that metadata is safely committed in staged/
+        fs.readdir(WORK_DIR, (err, files) => {
+          if (err || !Array.isArray(files)) return;
+          const prefix = `studymedia-${jobId}`;
+          for (const f of files) {
+            if (f.startsWith(prefix)) fs.unlink(path.join(WORK_DIR, f), () => {});
+          }
+        });
+      } catch (stageErr) {
+        console.warn(`[Job ${jobId}] Staging move failed, serving from tmp: ${stageErr.message}`);
+        stagedPath = foundFile;
+      }
+
+      job.filePath = stagedPath;
       job.fileSize = fileSize;
       job.title = extractedTitle;
       job.resolution = mediaProbe.resolution;
@@ -1001,7 +1127,9 @@ setInterval(() => {
     if (job.downloading) continue;
     const refTime = job.completedAt || job.updatedAt || job.createdAt;
     const isTerminal = job.state === 'ready' || job.state === 'error' || job.state === 'cancelled';
-    if (isTerminal && now - refTime > JOB_TTL_MS) {
+    // Staged (ready) files wait up to 60 min for the client's DELETE /extract/ack; others 15 min
+    const ttl = job.state === 'ready' ? STAGED_TTL_MS : JOB_TTL_MS;
+    if (isTerminal && now - refTime > ttl) {
       cleanupJobFiles(jobId);
       jobs.delete(jobId);
       console.log(`[Job ${jobId}] Expired and cleaned up (TTL)`);
@@ -1022,6 +1150,10 @@ setInterval(() => {
 // Tier 1 Health Check (fast response for StudyMedia's 1.5s ping)
 app.get('/health', requireApiKey, (req, res) => {
   res.json({
+    ok: true,
+    draining,
+    stagedJobs: countStagedJobs(),
+    maxStagedJobs: MAX_STAGED_JOBS,
     status: 'ok',
     service: 'studymedia-sidecar',
     asyncJobs: true,
@@ -1036,9 +1168,25 @@ app.get('/health', requireApiKey, (req, res) => {
 
 // Step 1: Start an async yt-dlp extraction job (returns HTTP 202 + { jobId } immediately)
 app.post('/extract/start', requireApiKey, (req, res) => {
+  if (draining) {
+    return res.status(503).json({
+      error: 'Sidecar is draining for maintenance. Retry shortly.',
+      code: 'SIDE_CAR_DRAINING',
+      retryable: true,
+    });
+  }
+
   const ip = getClientIp(req);
   if (!checkExtractRateLimit(ip)) {
     return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
+  }
+
+  if (countStagedJobs() >= MAX_STAGED_JOBS) {
+    return res.status(503).json({
+      error: `Staging buffer full (${MAX_STAGED_JOBS} files awaiting device transfer). Retry shortly.`,
+      code: 'STAGING_FULL',
+      retryable: true,
+    });
   }
 
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
@@ -1136,12 +1284,19 @@ app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
     });
   }
 
+  // Default: keep staged file in sidecar/staged/ until client confirms atomic save via DELETE /extract/ack/:jobId
+  // (or 60-min TTL). Pass ?keep=0 only for legacy single-shot callers.
+  const keepStaged = req.query.keep !== '0';
   job.downloading = true;
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     job.downloading = false;
+    if (keepStaged) {
+      job.completedAt = Date.now();
+      return;
+    }
     cleanupJobFiles(jobId);
     jobs.delete(jobId);
   };
@@ -1175,6 +1330,42 @@ app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
   res.on('finish', cleanup);
   res.on('close', cleanup);
   stream.pipe(res);
+});
+
+// Client confirms the file was safely written to the device -> free PC staging disk space
+app.delete('/extract/ack/:jobId', requireApiKey, (req, res) => {
+  const jobId = req.params.jobId;
+  const job = jobs.get(jobId);
+  if (job) {
+    clearTimeout(job.killTimer);
+    jobs.delete(jobId);
+  }
+  cleanupJobFiles(jobId);
+  return res.json({ ok: true, alreadyGone: !job });
+});
+
+// Graceful maintenance drain: refuse new extractions and wait (max 30s) for active file streams
+app.post('/admin/drain', requireApiKey, async (req, res) => {
+  draining = true;
+  const deadline = Date.now() + 30_000;
+  const activeStreams = () => [...jobs.values()].filter((j) => j.downloading).length;
+  while (activeStreams() > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  console.log(`[Admin] Drain requested — active streams remaining: ${activeStreams()}`);
+  return res.json({
+    ok: true,
+    draining: true,
+    activeStreams: activeStreams(),
+    activeJobs,
+    stagedJobs: countStagedJobs(),
+    safeToRestart: activeStreams() === 0,
+  });
+});
+
+app.post('/admin/resume', requireApiKey, (req, res) => {
+  draining = false;
+  return res.json({ ok: true, draining: false });
 });
 
 // Optional: Cancel an in-progress extraction job cleanly
@@ -2057,6 +2248,8 @@ app.get('/dub/queue/download/:queueId', requireApiKey, (req, res) => {
 app.use((req, res) => {
   res.status(404).json({ error: 'Not found' });
 });
+
+recoverStorageOnStartup();
 
 app.listen(PORT, HOST, () => {
   console.log(`StudyMedia sidecar listening securely on http://${HOST}:${PORT}`);

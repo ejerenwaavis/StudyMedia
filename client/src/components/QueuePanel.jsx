@@ -159,8 +159,10 @@ function SortableQueueCard({
 
   const isActivelyDownloading =
     queueEntry?.status === 'downloading' ||
+    queueEntry?.status === 'saving' ||
     queueEntry?.status === 'cooldown' ||
     queueEntry?.status === 'backoff';
+  const isStagedWaiting = queueEntry?.status === 'staged';
   const isQueuedWaiting = queueEntry?.status === 'queued';
   const isPausedWaiting = queueEntry?.status === 'paused';
   const isErrorRetryable = queueEntry?.status === 'error';
@@ -337,13 +339,15 @@ function SortableQueueCard({
               </span>
             )}
 
-            {/* Queued / Paused / Error (#N) badge with one-tap Cancel 'X' */}
-            {(isQueuedWaiting || isPausedWaiting || isErrorRetryable) && (
+            {/* Staged / Queued / Paused / Error (#N) badge with one-tap Cancel 'X' */}
+            {(isStagedWaiting || isQueuedWaiting || isPausedWaiting || isErrorRetryable) && (
               <span
                 onClick={(e) => e.stopPropagation()}
                 className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
                   isErrorRetryable
                     ? 'border-red-500/40 bg-red-500/15 text-red-300'
+                    : isStagedWaiting
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                     : isPausedWaiting
                     ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
                     : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
@@ -351,6 +355,8 @@ function SortableQueueCard({
               >
                 {isErrorRetryable
                   ? `Retry (#${queueEntry.position || 1})`
+                  : isStagedWaiting
+                  ? 'Staged on PC'
                   : isPausedWaiting
                   ? `Paused (#${queueEntry.position || 1})`
                   : `Queued (#${queueEntry.position || 2})`}
@@ -491,6 +497,7 @@ function SortableQueueCard({
 
                 {sidecarConfigured &&
                   item.sourceType === 'youtube' &&
+                  !isStagedWaiting &&
                   !isQueuedWaiting &&
                   !isPausedWaiting && (
                   <button
@@ -507,7 +514,11 @@ function SortableQueueCard({
                     ) : (
                       <Server className="h-2.5 w-2.5" />
                     )}
-                    {isActivelyDownloading ? 'Downloading...' : 'Sidecar'}
+                    {queueEntry?.status === 'saving'
+                      ? 'Saving...'
+                      : isActivelyDownloading
+                      ? 'Downloading...'
+                      : 'Sidecar'}
                   </button>
                 )}
               </>
@@ -1617,7 +1628,7 @@ export default function QueuePanel({
             </div>
           )}
 
-          {/* Unified Sticky Active Sidecar Queue Progress Bar */}
+          {/* Unified Sticky Active 2-Lane Sidecar Queue Progress Bar */}
           {batchDownload && batchDownload.isRunning && (
             <div className="space-y-1.5 rounded-xl border border-emerald-500/40 bg-obsidian-950/95 p-2.5 shadow-lg">
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -1627,9 +1638,16 @@ export default function QueuePanel({
                   ) : (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                   )}
-                  <span className="truncate">
+                  <span
+                    className="truncate"
+                    title={batchDownload.laneText || batchDownload.phase || 'Downloading...'}
+                  >
                     {batchDownload.status === 'paused'
                       ? `Paused • ${batchDownload.completed} of ${batchDownload.total}`
+                      : batchDownload.laneText
+                      ? `${batchDownload.laneText}${
+                          batchDownload.speed ? ` • ${batchDownload.speed}` : ''
+                        }`
                       : `${batchDownload.currentIndex}/${batchDownload.total} • ${
                           batchDownload.phase || 'Downloading...'
                         }${batchDownload.itemPct != null ? ` ${batchDownload.itemPct}%` : ''}${
@@ -1666,18 +1684,30 @@ export default function QueuePanel({
                 </div>
               </div>
 
-              {batchDownload.activeItemTitle && (
-                <p className="truncate text-[10px] text-zinc-400">
-                  {batchDownload.status === 'cooldown'
-                    ? 'Up next: '
-                    : batchDownload.status === 'backoff'
-                    ? 'Auto-retrying: '
-                    : 'Current: '}
-                  {batchDownload.activeItemTitle}
-                  {batchDownload.queuedCount > 0
-                    ? ` (+${batchDownload.queuedCount} queued)`
-                    : ''}
-                </p>
+              {batchDownload.fetching && batchDownload.saving ? (
+                <div className="space-y-0.5 text-[10px] text-zinc-400">
+                  <p className="truncate">
+                    <span className="font-semibold text-emerald-300/90">Lane 1 (PC): </span>
+                    {batchDownload.fetching.title}
+                  </p>
+                  <p className="truncate">
+                    <span className="font-semibold text-sky-300/90">Lane 2 (Device): </span>
+                    {batchDownload.saving.title}
+                  </p>
+                </div>
+              ) : (
+                batchDownload.activeItemTitle && (
+                  <p className="truncate text-[10px] text-zinc-400">
+                    {batchDownload.status === 'cooldown'
+                      ? 'Up next: '
+                      : batchDownload.status === 'backoff'
+                      ? 'Auto-retrying: '
+                      : batchDownload.saving
+                      ? 'Saving to device: '
+                      : 'Current: '}
+                    {batchDownload.activeItemTitle}
+                  </p>
+                )
               )}
 
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-800">
@@ -1688,7 +1718,14 @@ export default function QueuePanel({
                       100,
                       Math.round(
                         ((batchDownload.completed +
-                          (batchDownload.itemPct != null ? batchDownload.itemPct / 100 : 0.25)) /
+                          (batchDownload.fetching?.pct != null
+                            ? (batchDownload.fetching.pct / 100) * 0.5
+                            : 0) +
+                          (batchDownload.saving?.pct != null
+                            ? 0.5 + (batchDownload.saving.pct / 100) * 0.5
+                            : batchDownload.itemPct != null && !batchDownload.fetching
+                            ? batchDownload.itemPct / 100
+                            : 0)) /
                           Math.max(1, batchDownload.total)) *
                           100
                       )

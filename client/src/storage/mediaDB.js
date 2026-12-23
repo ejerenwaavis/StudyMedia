@@ -34,8 +34,18 @@ export async function saveMediaFile({
   duration = 0,
   subtitles = [],
   dubs = null,
+  expectedBytes = 0,
   createdAt = new Date().toISOString(),
 }) {
+  // Integrity guard: never commit a truncated download (when Content-Length is known)
+  const expected = Number(expectedBytes) > 0 ? Number(expectedBytes) : 0;
+  if (expected > 0 && (!blob || blob.size !== expected)) {
+    const err = new Error(
+      `Incomplete download (${blob?.size || 0} of ${expected} bytes). File was not saved.`
+    );
+    err.isIntegrityError = true;
+    throw err;
+  }
   const db = await getDB();
   const existing = await db.get(STORE_NAME, id).catch(() => null);
   const cleanSubtitles = Array.isArray(subtitles)
