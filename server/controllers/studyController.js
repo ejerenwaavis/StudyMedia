@@ -1,8 +1,8 @@
 const StudyItem = require('../models/StudyItem');
 const UserSettings = require('../models/UserSettings');
 const Playlist = require('../models/Playlist');
-const { getDBStatus } = require('../config/db');
-const { isR2Configured } = require('../services/r2Client');
+const { ensureDBConnected, getDBStatus } = require('../config/db');
+const { isR2Configured, getR2ConfigDiagnostics } = require('../services/r2Client');
 
 function getWorkspaceId(req) {
   // Strictly scope all user records to req.user.id when authenticated
@@ -174,12 +174,15 @@ function extractYtInitialDataJson(html) {
   return null;
 }
 
-exports.getHealth = (req, res) => {
+exports.getHealth = async (req, res) => {
+  await ensureDBConnected();
+  const r2Diag = getR2ConfigDiagnostics();
   res.json({
     ok: true,
     service: 'StudyMedia API',
     dbConnected: getDBStatus(),
-    r2Configured: isR2Configured(),
+    r2Configured: r2Diag.configured,
+    r2MissingEnvVars: r2Diag.missingEnvVars,
     authConfigured: Boolean(process.env.JWT_SECRET && process.env.INVITE_CODE),
     timestamp: new Date().toISOString(),
   });
@@ -385,6 +388,7 @@ exports.getYouTubePlaylist = async (req, res) => {
 
 exports.getState = async (req, res) => {
   const workspaceId = getWorkspaceId(req);
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false, settings: null, items: [] });
   }
@@ -427,6 +431,7 @@ exports.upsertItem = async (req, res) => {
     return res.json({ synced: false, skipped: 'local-only' });
   }
 
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false });
   }
@@ -471,6 +476,7 @@ exports.saveProgress = async (req, res) => {
     return res.json({ synced: false, skipped: 'local-only' });
   }
 
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false });
   }
@@ -503,6 +509,7 @@ exports.deleteItem = async (req, res) => {
   const { videoId } = req.params;
   const hardDelete = req.query.hard === 'true';
 
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false });
   }
@@ -521,6 +528,7 @@ exports.deleteItem = async (req, res) => {
 
 exports.updateSettings = async (req, res) => {
   const workspaceId = getWorkspaceId(req);
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false });
   }
@@ -573,6 +581,7 @@ exports.updateSettings = async (req, res) => {
  * Return all playlists owned by req.user.id PLUS any playlists with isSharedWithFriends: true.
  */
 exports.getPlaylists = async (req, res) => {
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false, playlists: [] });
   }
@@ -619,11 +628,16 @@ exports.getPlaylists = async (req, res) => {
  * Upsert req.user.id's owned playlists, item order, r2Key refs, and lastPosition timestamps.
  */
 exports.syncPlaylists = async (req, res) => {
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.json({ synced: false });
   }
 
   const incoming = req.body?.playlists;
+  const deletedPlaylistIds = Array.isArray(req.body?.deletedPlaylistIds)
+    ? req.body.deletedPlaylistIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+
   if (!Array.isArray(incoming)) {
     return res.status(400).json({ error: 'playlists array is required' });
   }
@@ -632,15 +646,15 @@ exports.syncPlaylists = async (req, res) => {
     const ownedPlaylists = incoming.filter((pl) => pl && pl.id && pl.isOwner !== false);
     const keepIds = [];
 
-    // Load existing dubs per playlist item so concurrent device syncs never erase existing dubs
-    const existingDocs = await Playlist.find({ userId: req.user.id })
-      .select('playlistId items.id items.dubs')
-      .lean();
-    const existingDubsByKey = new Map();
+    // Load existing user playlists so concurrent device syncs never clobber newer cloud changes, r2Keys, or dubs
+    const existingDocs = await Playlist.find({ userId: req.user.id }).lean();
+    const existingDocById = new Map();
+    const existingItemByKey = new Map();
     for (const doc of existingDocs) {
+      existingDocById.set(doc.playlistId, doc);
       for (const it of doc.items || []) {
-        if (it?.id && Array.isArray(it.dubs) && it.dubs.length > 0) {
-          existingDubsByKey.set(`${doc.playlistId}::${it.id}`, it.dubs);
+        if (it?.id) {
+          existingItemByKey.set(`${doc.playlistId}::${it.id}`, it);
         }
       }
     }
@@ -673,53 +687,110 @@ exports.syncPlaylists = async (req, res) => {
 
     for (const pl of ownedPlaylists) {
       const playlistId = String(pl.id).trim();
-      if (!playlistId) continue;
+      if (!playlistId || deletedPlaylistIds.includes(playlistId)) continue;
       keepIds.push(playlistId);
+
+      const existingDoc = existingDocById.get(playlistId);
+      const incomingUpdatedAt = Number(pl.updatedAt) || Date.now();
+      const serverIsNewer =
+        existingDoc && Number(existingDoc.updatedAt || 0) > incomingUpdatedAt;
+
+      // If another device saved a strictly newer version of this playlist, only merge non-destructive item progress/r2Key/dubs
+      if (serverIsNewer) {
+        const incomingById = new Map(
+          (Array.isArray(pl.items) ? pl.items : [])
+            .filter((it) => it && (it.id || it.videoId))
+            .map((it) => [String(it.id || it.videoId), it])
+        );
+        let progressMerged = false;
+        const nextServerItems = (existingDoc.items || []).map((srvItem) => {
+          const inc = incomingById.get(srvItem.id);
+          if (!inc) return srvItem;
+          const nextPos = Math.max(Number(srvItem.lastPosition) || 0, Number(inc.lastPosition) || 0);
+          const nextR2 = srvItem.r2Key || inc.r2Key || null;
+          const nextDubs = mergeItemDubs(srvItem.dubs, inc.dubs);
+          if (
+            nextPos !== (srvItem.lastPosition || 0) ||
+            nextR2 !== (srvItem.r2Key || null) ||
+            nextDubs.length !== (srvItem.dubs?.length || 0)
+          ) {
+            progressMerged = true;
+            return {
+              ...srvItem,
+              lastPosition: nextPos,
+              r2Key: nextR2,
+              sourceType: nextR2 && srvItem.sourceType !== 'youtube' ? 'r2' : srvItem.sourceType,
+              dubs: nextDubs,
+              updatedAt: Math.max(Number(srvItem.updatedAt) || 0, Number(inc.updatedAt) || 0),
+            };
+          }
+          return srvItem;
+        });
+
+        if (progressMerged) {
+          await Playlist.updateOne(
+            { userId: req.user.id, playlistId },
+            { $set: { items: nextServerItems } }
+          );
+        }
+        continue;
+      }
 
       const cleanItems = Array.isArray(pl.items)
         ? pl.items
             .filter((item) => item && (item.id || item.videoId))
             .map((item, idx) => {
               const id = String(item.id || item.videoId);
+              const existingItem = existingItemByKey.get(`${playlistId}::${id}`);
+              const resolvedR2Key =
+                item.r2Key !== undefined ? item.r2Key || null : existingItem?.r2Key || null;
+
               // Persist R2 items, YouTube, Vimeo, Direct; strip transient device-only localBlobId
               const effectiveSourceType =
-                item.sourceType === 'local' && item.r2Key
+                item.sourceType === 'local' && resolvedR2Key
                   ? 'r2'
                   : item.sourceType === 'local' && item.sourceUrl
                   ? 'youtube'
                   : item.sourceType || 'youtube';
 
-              const mergedDubs = mergeItemDubs(
-                existingDubsByKey.get(`${playlistId}::${id}`),
-                item.dubs
-              );
+              const mergedDubs = mergeItemDubs(existingItem?.dubs, item.dubs);
+              const itemUpdatedAt =
+                Number(item.updatedAt) ||
+                Number(existingItem?.updatedAt) ||
+                incomingUpdatedAt;
 
               return {
                 id,
                 videoId: id,
                 sourceType: effectiveSourceType,
-                sourceUrl: item.sourceUrl || null,
-                r2Key: item.r2Key || null,
-                playlistId: item.playlistId || null,
-                playlistTitle: item.playlistTitle || null,
-                title: item.title || `Lecture (${id})`,
-                author: item.author || '',
+                sourceUrl: item.sourceUrl || existingItem?.sourceUrl || null,
+                r2Key: resolvedR2Key,
+                playlistId: item.playlistId || existingItem?.playlistId || null,
+                playlistTitle: item.playlistTitle || existingItem?.playlistTitle || null,
+                title: item.title || existingItem?.title || `Lecture (${id})`,
+                author: item.author || existingItem?.author || '',
                 // Avoid storing massive base64 canvas data URLs in MongoDB if they exceed 40KB
                 thumbnail:
                   typeof item.thumbnail === 'string' && item.thumbnail.length <= 45000
                     ? item.thumbnail
-                    : null,
-                duration: Number(item.duration) || 0,
-                lastPosition: Number(item.lastPosition) || 0,
-                mimeType: item.mimeType || null,
-                sizeBytes: item.sizeBytes ? Number(item.sizeBytes) : null,
-                resolution: item.resolution || null,
+                    : existingItem?.thumbnail || null,
+                duration: Number(item.duration) || Number(existingItem?.duration) || 0,
+                lastPosition: Math.max(
+                  Number(item.lastPosition) || 0,
+                  Number(existingItem?.lastPosition) || 0
+                ),
+                mimeType: item.mimeType || existingItem?.mimeType || null,
+                sizeBytes: item.sizeBytes ? Number(item.sizeBytes) : existingItem?.sizeBytes || null,
+                resolution: item.resolution || existingItem?.resolution || null,
                 queueOrder: idx,
                 lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
-                publishedAt: item.publishedAt || null,
-                addedAt: Number(item.addedAt) || Number(pl.createdAt) || Date.now(),
+                publishedAt: item.publishedAt || existingItem?.publishedAt || null,
+                addedAt: Number(item.addedAt) || Number(existingItem?.addedAt) || Number(pl.createdAt) || Date.now(),
+                updatedAt: itemUpdatedAt,
                 pinnedOffline: Boolean(item.pinnedOffline),
-                completedAt: item.completedAt ? Number(item.completedAt) : null,
+                completedAt: item.completedAt
+                  ? Number(item.completedAt)
+                  : existingItem?.completedAt || null,
                 dubs: mergedDubs,
               };
             })
@@ -742,7 +813,7 @@ exports.syncPlaylists = async (req, res) => {
             autoDownloadFormat: pl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4',
             sortBy: safeSortBy,
             items: cleanItems,
-            updatedAt: Number(pl.updatedAt) || Date.now(),
+            updatedAt: incomingUpdatedAt,
           },
           $setOnInsert: {
             userId: req.user.id,
@@ -754,15 +825,20 @@ exports.syncPlaylists = async (req, res) => {
       );
     }
 
-    // Remove owned playlists that the user deleted locally (only when keepIds is non-empty so an empty bug never wipes DB)
-    if (keepIds.length > 0) {
+    // Strictly delete ONLY playlists explicitly deleted by the user (never wipe playlists created on another device!)
+    if (deletedPlaylistIds.length > 0) {
       await Playlist.deleteMany({
         userId: req.user.id,
-        playlistId: { $nin: keepIds },
+        playlistId: { $in: deletedPlaylistIds },
       });
     }
 
-    return res.json({ synced: true, count: keepIds.length });
+    return res.json({
+      synced: true,
+      count: keepIds.length,
+      deletedCount: deletedPlaylistIds.length,
+      serverTime: Date.now(),
+    });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to sync playlists', details: err.message });
   }

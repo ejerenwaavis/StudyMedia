@@ -38,6 +38,7 @@ const playlistItemSchema = new mongoose.Schema(
     lastWatchedAt: { type: String, default: null },
     publishedAt: { type: String, default: null },
     addedAt: { type: Number, default: () => Date.now() },
+    updatedAt: { type: Number, default: () => Date.now() },
     pinnedOffline: { type: Boolean, default: false },
     completedAt: { type: Number, default: null },
     dubs: { type: [dubTrackSchema], default: [] },

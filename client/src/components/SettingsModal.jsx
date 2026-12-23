@@ -53,6 +53,9 @@ export default function SettingsModal({
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
   folderStatus = null,
   storagePersisted = false,
+  syncStatus = 'idle',
+  lastCloudSyncAt = null,
+  onSyncNow,
   onLinkDeviceFolder,
   onReconnectDeviceFolder,
   onUnlinkDeviceFolder,
@@ -605,20 +608,43 @@ export default function SettingsModal({
 
           {/* Cloud Sync Profile */}
           <div className="rounded-xl border border-zinc-800 bg-obsidian-950 p-3.5">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
                 <Cloud className="h-3.5 w-3.5 text-amber-400" />
-                Cloud Sync Profile ID
+                Cloud Sync Profile &amp; MongoDB
               </span>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  dbConnected
-                    ? 'bg-emerald-500/15 text-emerald-400'
-                    : 'bg-zinc-800 text-zinc-400'
-                }`}
-              >
-                {dbConnected ? 'MongoDB Connected' : 'Local Mode'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    syncStatus === 'error'
+                      ? 'bg-red-500/15 text-red-400'
+                      : dbConnected
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  {syncStatus === 'syncing'
+                    ? 'Syncing...'
+                    : syncStatus === 'error'
+                    ? 'Sync Error'
+                    : dbConnected
+                    ? 'MongoDB Synced'
+                    : 'Local Mode'}
+                </span>
+                {onSyncNow && (
+                  <button
+                    type="button"
+                    disabled={syncStatus === 'syncing'}
+                    onClick={onSyncNow}
+                    className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-obsidian-800 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 transition hover:border-amber-500/50 hover:text-white disabled:opacity-40"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${syncStatus === 'syncing' ? 'animate-spin text-amber-400' : ''}`}
+                    />
+                    Sync Now
+                  </button>
+                )}
+              </div>
             </div>
             <input
               type="text"
@@ -628,7 +654,10 @@ export default function SettingsModal({
               className="w-full rounded-lg border border-zinc-700 bg-obsidian-900 px-3 py-2 font-mono text-xs text-white focus:border-amber-500 focus:outline-none"
             />
             <p className="mt-1.5 text-[11px] text-zinc-500">
-              Use the same Profile ID on your phone and desktop to sync queue, resume timestamps & sidecar config.
+              {lastCloudSyncAt
+                ? `Last synced ${new Date(lastCloudSyncAt).toLocaleTimeString()} • `
+                : ''}
+              Playlists, item order, and playback timestamps automatically sync across your devices.
             </p>
           </div>
 
@@ -642,7 +671,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v3.9 • Dec 13
+              StudyMedia v4.0 • Dec 23
             </span>
             <div className="flex items-center gap-2">
               <button

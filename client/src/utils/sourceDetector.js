@@ -197,6 +197,7 @@ export function createLocalQueueItem({
     lastWatchedAt: new Date().toISOString(),
     publishedAt: null,
     addedAt: Date.now(),
+    updatedAt: Date.now(),
     pinnedOffline: false,
     completedAt: null,
   };
@@ -236,36 +237,41 @@ export function normalizeQueueItem(item) {
 
   const isOfflineReady = Boolean(item.isOfflineReady && item.localBlobId);
 
-  return {
-    ...item,
-    id,
-    videoId: id,
-    sourceType,
-    sourceUrl,
-    r2Key: item.r2Key || null,
-    localBlobId: item.localBlobId || (sourceType === 'local' && item.isOfflineReady ? id : null),
-    playlistId: item.playlistId || null,
-    playlistTitle: item.playlistTitle || null,
-    title: item.title || `Lecture (${id})`,
-    author: item.author || '',
-    thumbnail:
-      item.thumbnail ||
-      (sourceType === 'youtube' && !id.startsWith('playlist:') ? getThumbnailUrl(id) : null),
-    duration: Number(item.duration) || 0,
-    lastPosition: Number(item.lastPosition) || 0,
-    isOfflineReady,
-    mimeType: item.mimeType || null,
-    sizeBytes: item.sizeBytes || null,
-    resolution: item.resolution || null,
-    inQueue: item.inQueue !== undefined ? Boolean(item.inQueue) : true,
-    queueOrder: item.queueOrder ?? 0,
-    lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
-    publishedAt: item.publishedAt || null,
-    addedAt: Number(item.addedAt) || Date.parse(item.lastWatchedAt || '') || Date.now(),
-    pinnedOffline: Boolean(item.pinnedOffline),
-    completedAt: item.completedAt ? Number(item.completedAt) : null,
-    dubs: Array.isArray(item.dubs) ? item.dubs : [],
-  };
+    const addedAt = Number(item.addedAt) || Date.parse(item.lastWatchedAt || '') || Date.now();
+    return {
+      ...item,
+      id,
+      videoId: id,
+      sourceType,
+      sourceUrl,
+      r2Key: item.r2Key || null,
+      localBlobId: item.localBlobId || (sourceType === 'local' && item.isOfflineReady ? id : null),
+      storageBackend:
+        item.storageBackend ||
+        (String(item.localBlobId || '').startsWith('folder:') ? 'folder' : isOfflineReady ? 'idb' : null),
+      playlistId: item.playlistId || null,
+      playlistTitle: item.playlistTitle || null,
+      title: item.title || `Lecture (${id})`,
+      author: item.author || '',
+      thumbnail:
+        item.thumbnail ||
+        (sourceType === 'youtube' && !id.startsWith('playlist:') ? getThumbnailUrl(id) : null),
+      duration: Number(item.duration) || 0,
+      lastPosition: Number(item.lastPosition) || 0,
+      isOfflineReady,
+      mimeType: item.mimeType || null,
+      sizeBytes: item.sizeBytes || null,
+      resolution: item.resolution || null,
+      inQueue: item.inQueue !== undefined ? Boolean(item.inQueue) : true,
+      queueOrder: item.queueOrder ?? 0,
+      lastWatchedAt: item.lastWatchedAt || new Date().toISOString(),
+      publishedAt: item.publishedAt || null,
+      addedAt,
+      updatedAt: Number(item.updatedAt) || addedAt,
+      pinnedOffline: Boolean(item.pinnedOffline),
+      completedAt: item.completedAt ? Number(item.completedAt) : null,
+      dubs: Array.isArray(item.dubs) ? item.dubs : [],
+    };
 }
 
 /**

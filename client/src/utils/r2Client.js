@@ -7,24 +7,63 @@ import {
 } from '../storage/folderStorage.js';
 
 /**
+ * Check live Cloudflare R2 Cloud Vault server configuration & missing env vars.
+ */
+export async function checkR2Status() {
+  try {
+    const res = await fetch('/api/r2/status');
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: res.ok,
+      configured: Boolean(data?.configured),
+      missingEnvVars: Array.isArray(data?.missingEnvVars) ? data.missingEnvVars : [],
+      bucketName: data?.bucketName || null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      missingEnvVars: [],
+      error: err?.message || 'Unable to reach /api/r2/status',
+    };
+  }
+}
+
+/**
  * Upload a local Device Folder file or IndexedDB Blob directly to Cloudflare R2 using a 15-minute Presigned PUT URL.
  * Uses XMLHttpRequest for live upload percentage tracking.
  */
 export async function uploadLocalItemToR2({ item, onProgress }) {
   const blobId = item.localBlobId || item.id;
+  const isFolderRef = String(blobId || '').startsWith('folder:');
   let record = null;
+
   if (getActiveFolderHandle()) {
     record = await readMediaFromFolder(item.id || blobId).catch(() => null);
   }
-  if (!record || !record.blob) {
-    record = await getMediaFile(blobId);
+  if ((!record || !record.blob) && !isFolderRef) {
+    record = await getMediaFile(blobId).catch(() => null);
+  }
+  if ((!record || !record.blob) && item.id && item.id !== blobId) {
+    record = await getMediaFile(item.id).catch(() => null);
   }
   if (!record || !record.blob) {
+    if (isFolderRef && !getActiveFolderHandle()) {
+      throw new Error(
+        'Reconnect your Device Study Folder first so StudyMedia can read this file and upload it to Cloud Vault.'
+      );
+    }
     throw new Error('Local media file not found in Device Folder or IndexedDB.');
   }
 
-  const contentType = record.mimeType || item.mimeType || record.blob.type || 'video/mp4';
-  const fileName = record.fileName || `${item.title || 'lecture'}.mp4`;
+  const isAudio =
+    String(record.mimeType || item.mimeType || record.blob.type || '')
+      .toLowerCase()
+      .startsWith('audio/');
+  const contentType =
+    record.mimeType || item.mimeType || record.blob.type || (isAudio ? 'audio/mpeg' : 'video/mp4');
+  const ext = isAudio ? 'mp3' : 'mp4';
+  const fileName = record.fileName || `${item.id || item.title || 'lecture'}.${ext}`;
 
   // Step 1: Request Presigned PUT URL from StudyMedia API
   const presignRes = await authFetch('/api/r2/upload-url', {
@@ -39,7 +78,12 @@ export async function uploadLocalItemToR2({ item, onProgress }) {
 
   const presignData = await presignRes.json().catch(() => ({}));
   if (!presignRes.ok || !presignData.uploadUrl || !presignData.r2Key) {
-    throw new Error(presignData.error || `Failed to obtain R2 upload URL (HTTP ${presignRes.status})`);
+    throw new Error(
+      presignData.error ||
+        (presignRes.status === 503
+          ? 'Cloudflare R2 Cloud Vault is not configured on the server yet (check R2_* env vars).'
+          : `Failed to obtain R2 upload URL (HTTP ${presignRes.status})`)
+    );
   }
 
   // Step 2: PUT Blob directly from browser -> Cloudflare R2
@@ -59,13 +103,27 @@ export async function uploadLocalItemToR2({ item, onProgress }) {
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress?.({ loaded: record.blob.size, total: record.blob.size, pct: 100 });
         resolve();
+      } else if (xhr.status === 403) {
+        reject(
+          new Error(
+            'Cloudflare R2 rejected upload (HTTP 403 Forbidden). Verify R2 API token has Object Read & Write access.'
+          )
+        );
       } else {
-        reject(new Error(`Cloudflare R2 upload failed (HTTP ${xhr.status}). Check R2 CORS policy.`));
+        reject(
+          new Error(
+            `Cloudflare R2 upload failed (HTTP ${xhr.status}). Check R2 bucket permissions & CORS policy.`
+          )
+        );
       }
     };
 
     xhr.onerror = () => {
-      reject(new Error('Network/CORS error while uploading to Cloudflare R2.'));
+      reject(
+        new Error(
+          'Upload blocked by CORS or network error. Add https://studymedia.aceddivision.com (PUT, GET, HEAD) to your Cloudflare R2 Bucket CORS policy.'
+        )
+      );
     };
 
     xhr.send(record.blob);

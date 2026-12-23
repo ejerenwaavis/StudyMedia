@@ -624,3 +624,88 @@ export async function scanFolderInventory(handleOverride = null) {
 
   return inventory;
 }
+
+/**
+ * Migrate a single offline lecture (plus any WebVTT captions and AI dub MP3s)
+ * from IndexedDB directly into the linked Device Study Folder using deterministic
+ * {videoId}.{mp4|mp3} naming, then free the old IndexedDB blob.
+ */
+export async function migrateIndexedDbItemToFolder(
+  item,
+  { getMediaFile, deleteMediaFile },
+  handleOverride = null
+) {
+  const dir = await ensureWritableHandle(handleOverride);
+  if (!dir) {
+    throw new Error('Device Study Folder is not connected or writable.');
+  }
+
+  const oldBlobId = item?.localBlobId || item?.id;
+  if (!oldBlobId) {
+    throw new Error('Item has no local IndexedDB blob reference.');
+  }
+
+  // Already stored in the Device Folder -> verify & return clean metadata
+  if (String(oldBlobId).startsWith('folder:')) {
+    const existing = await readMediaFromFolder(item.id, dir);
+    if (existing?.blob) {
+      return {
+        localBlobId: existing.id,
+        storageBackend: 'folder',
+        isOfflineReady: true,
+        mimeType: existing.mimeType,
+        sizeBytes: existing.sizeBytes,
+        hasSubtitles: (existing.subtitles?.length || 0) > 0 || Boolean(item.hasSubtitles),
+        updatedAt: Date.now(),
+      };
+    }
+  }
+
+  const record =
+    (await getMediaFile(oldBlobId).catch(() => null)) ||
+    (item.id !== oldBlobId ? await getMediaFile(item.id).catch(() => null) : null);
+
+  if (!record || !record.blob) {
+    throw new Error(`Offline file for "${item.title || item.id}" was not found in IndexedDB.`);
+  }
+
+  const isAudio = String(record.mimeType || item.mimeType || '')
+    .toLowerCase()
+    .startsWith('audio/');
+
+  const saved = await saveMediaToFolder(
+    item.id,
+    {
+      blob: record.blob,
+      mimeType: record.mimeType || item.mimeType || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+      ext: isAudio ? 'mp3' : 'mp4',
+      subtitles: Array.isArray(record.subtitles) ? record.subtitles : [],
+    },
+    dir
+  );
+
+  // Also migrate any locally cached IndexedDB AI dub tracks to {videoId}.dub.{lang}.mp3
+  if (Array.isArray(record.dubs) && record.dubs.length > 0) {
+    for (const dub of record.dubs) {
+      if (dub?.blob && dub?.lang) {
+        await saveDubToFolder(item.id, { lang: dub.lang, blob: dub.blob }, dir).catch(() => {});
+      }
+    }
+  }
+
+  // Free browser IndexedDB storage quota now that the file is safely written to disk
+  if (oldBlobId && !String(oldBlobId).startsWith('folder:')) {
+    await deleteMediaFile(oldBlobId).catch(() => {});
+  }
+
+  return {
+    sourceType: 'local',
+    localBlobId: saved.localBlobId,
+    storageBackend: 'folder',
+    isOfflineReady: true,
+    mimeType: saved.mimeType,
+    sizeBytes: saved.sizeBytes,
+    hasSubtitles: saved.savedSubsCount > 0 || Boolean(item.hasSubtitles),
+    updatedAt: Date.now(),
+  };
+}

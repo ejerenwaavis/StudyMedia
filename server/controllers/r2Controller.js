@@ -1,8 +1,9 @@
 const crypto = require('crypto');
 const Playlist = require('../models/Playlist');
-const { getDBStatus } = require('../config/db');
+const { ensureDBConnected, getDBStatus } = require('../config/db');
 const {
   isR2Configured,
+  getR2ConfigDiagnostics,
   createPresignedUploadUrl,
   createPresignedStreamUrl,
   deleteR2Object,
@@ -29,12 +30,23 @@ function isOwnedR2Key(key, userId) {
 }
 
 exports.getStatus = (req, res) => {
-  res.json({ configured: isR2Configured() });
+  const diag = getR2ConfigDiagnostics();
+  res.json({
+    ok: true,
+    configured: diag.configured,
+    missingEnvVars: diag.missingEnvVars,
+    bucketName: diag.bucketName,
+    corsRequiredOrigin: 'https://studymedia.aceddivision.com',
+  });
 };
 
 exports.getUploadUrl = async (req, res) => {
-  if (!isR2Configured()) {
-    return res.status(503).json({ error: 'Cloudflare R2 Cloud Vault is not configured on the server.' });
+  const diag = getR2ConfigDiagnostics();
+  if (!diag.configured) {
+    return res.status(503).json({
+      error: `Cloudflare R2 Cloud Vault is not configured on the server yet (missing ${diag.missingEnvVars.join(', ')}).`,
+      missingEnvVars: diag.missingEnvVars,
+    });
   }
 
   const { fileName, contentType, sizeBytes, type, lang } = req.body || {};
@@ -92,6 +104,7 @@ exports.getStreamUrl = async (req, res) => {
   let hasSharedAccess = false;
 
   if (!isOwner && !isAdmin) {
+    await ensureDBConnected();
     if (getDBStatus()) {
       const sharedPlaylist = await Playlist.findOne({
         isSharedWithFriends: true,
@@ -139,6 +152,7 @@ exports.deleteObject = async (req, res) => {
     await deleteR2Object({ key });
 
     // Cleanly strip the deleted r2Key from any playlist items or item dubs referencing it
+    await ensureDBConnected();
     if (getDBStatus()) {
       await Promise.all([
         Playlist.updateMany(

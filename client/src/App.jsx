@@ -30,6 +30,7 @@ import {
   ListPlus,
   FolderOpen,
   FolderCheck,
+  Cloud,
 } from 'lucide-react';
 import VideoPlayer from './components/VideoPlayer';
 import QueuePanel from './components/QueuePanel';
@@ -54,6 +55,7 @@ import {
   downloadR2ItemOffline,
   deleteR2CloudObject,
   uploadDubBlobToR2,
+  checkR2Status,
 } from './utils/r2Client';
 import {
   detectSourceFromUrl,
@@ -86,6 +88,7 @@ import {
   deleteMediaFromFolder,
   scanFolderInventory,
   toSafeFileStem,
+  migrateIndexedDbItemToFolder,
 } from './storage/folderStorage';
 import {
   extractViaSidecar,
@@ -100,7 +103,7 @@ import {
   normalizeVideoQuality,
   DEFAULT_FALLBACK_CONVERTER_URL,
 } from './utils/sidecarClient';
-import { SequentialPlaylistDownloader } from './utils/playlistDownloader';
+import { UnifiedSidecarQueue } from './utils/playlistDownloader';
 
 const STORAGE_KEY = 'studymedia_state_v1';
 const DEFAULT_PLAYLIST_ID = 'default';
@@ -214,27 +217,45 @@ function normalizePlaylists(rawPlaylists) {
 
 /**
  * Offline-first merge of localStorage playlists with MongoDB server playlists.
- * NEVER overwrites non-empty local playlists with an empty server array.
- * Preserves local IndexedDB offline blobs, r2Key refs, and highest playback timestamps.
+ * - Newest `updatedAt` wins at both playlist and item level.
+ * - NEVER overwrites non-empty local playlists with an empty server array.
+ * - Respects explicit `deletedPlaylistIds` tombstones so deleted playlists don't resurrect.
+ * - Preserves device-local offline flags (`isOfflineReady`, `localBlobId`, `storageBackend`),
+ *   cloud `r2Key` refs, `dubs`, and highest playback timestamps without clobbering cloud order.
  */
-function mergeServerPlaylists(localPlaylists, serverPlaylists) {
-  const localList = Array.isArray(localPlaylists) ? localPlaylists : [];
-  const serverList = normalizePlaylists(serverPlaylists) || [];
+function mergeServerPlaylists(localPlaylists, serverPlaylists, deletedIdsInput = []) {
+  const deletedSet = new Set(
+    (Array.isArray(deletedIdsInput) ? deletedIdsInput : []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const localList = (Array.isArray(localPlaylists) ? localPlaylists : []).filter(
+    (pl) => !deletedSet.has(pl.id)
+  );
+  const serverList = (normalizePlaylists(serverPlaylists) || []).filter(
+    (pl) => !deletedSet.has(pl.id)
+  );
 
   // Never wipe non-empty local playlists when server returns empty
   if (serverList.length === 0) {
     const hasLocalContent = localList.some(
       (pl) => (pl.isOwner !== false && pl.items.length > 0) || pl.id !== DEFAULT_PLAYLIST_ID
     );
-    return { merged: localList, shouldPushLocal: hasLocalContent };
+    return {
+      merged: localList.length > 0 ? localList : [createDefaultPlaylist([])],
+      shouldPushLocal: hasLocalContent || deletedSet.size > 0,
+    };
   }
 
-  // Collect all device-local offline IndexedDB blobs so cloud sync never drops offline readiness
+  // Collect all device-local offline IndexedDB/Folder blobs so cloud sync never drops offline readiness
   const localItemById = new Map();
   for (const pl of localList) {
     for (const item of pl.items || []) {
       const prev = localItemById.get(item.id);
-      if (!prev || item.isOfflineReady || (item.lastPosition || 0) > (prev.lastPosition || 0)) {
+      if (
+        !prev ||
+        item.isOfflineReady ||
+        (item.updatedAt || 0) > (prev.updatedAt || 0) ||
+        (item.lastPosition || 0) > (prev.lastPosition || 0)
+      ) {
         localItemById.set(item.id, item);
       }
     }
@@ -260,29 +281,55 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
     return Array.from(byId.values());
   };
 
-  const mergeItemWithLocal = (item) => {
-    const localCopy = localItemById.get(item.id);
-    if (!localCopy) return item;
+  const mergeItemPair = (primaryItem, secondaryItem) => {
+    if (!secondaryItem) return primaryItem;
+    const localCopy = localItemById.get(primaryItem.id) || secondaryItem;
+    const hasLocalOffline = Boolean(localCopy?.isOfflineReady && localCopy?.localBlobId);
+    const resolvedR2Key = primaryItem.r2Key || secondaryItem.r2Key || null;
+    const primaryNewer = (primaryItem.updatedAt || 0) >= (secondaryItem.updatedAt || 0);
+    const base = primaryNewer ? primaryItem : secondaryItem;
+    const other = primaryNewer ? secondaryItem : primaryItem;
+
     return {
-      ...item,
-      r2Key: item.r2Key || localCopy.r2Key || null,
-      localBlobId: localCopy.isOfflineReady ? localCopy.localBlobId : item.localBlobId || null,
-      isOfflineReady: Boolean(localCopy.isOfflineReady && localCopy.localBlobId),
-      sourceType:
-        localCopy.isOfflineReady && localCopy.localBlobId
-          ? 'local'
-          : item.r2Key || localCopy.r2Key
-          ? 'r2'
-          : item.sourceType,
-      sizeBytes: localCopy.sizeBytes || item.sizeBytes || null,
-      resolution: localCopy.resolution || item.resolution || null,
-      lastPosition: Math.max(item.lastPosition || 0, localCopy.lastPosition || 0),
-      pinnedOffline: Boolean(item.pinnedOffline || localCopy.pinnedOffline),
-      publishedAt: item.publishedAt || localCopy.publishedAt || null,
-      addedAt: Number(item.addedAt) || Number(localCopy.addedAt) || Date.now(),
-      completedAt: item.completedAt || localCopy.completedAt || null,
-      dubs: mergeDubLists(localCopy.dubs, item.dubs),
+      ...other,
+      ...base,
+      r2Key: resolvedR2Key,
+      localBlobId: hasLocalOffline ? localCopy.localBlobId : null,
+      storageBackend: hasLocalOffline
+        ? localCopy.storageBackend ||
+          (String(localCopy.localBlobId || '').startsWith('folder:') ? 'folder' : 'idb')
+        : null,
+      isOfflineReady: hasLocalOffline,
+      sourceType: hasLocalOffline
+        ? 'local'
+        : resolvedR2Key
+        ? 'r2'
+        : base.sourceType === 'local'
+        ? other.sourceType || 'youtube'
+        : base.sourceType,
+      sizeBytes: localCopy?.sizeBytes || base.sizeBytes || other.sizeBytes || null,
+      resolution: localCopy?.resolution || base.resolution || other.resolution || null,
+      lastPosition: Math.max(primaryItem.lastPosition || 0, secondaryItem.lastPosition || 0),
+      pinnedOffline: Boolean(base.pinnedOffline ?? other.pinnedOffline),
+      publishedAt: base.publishedAt || other.publishedAt || null,
+      addedAt: Math.min(
+        Number(primaryItem.addedAt) || Infinity,
+        Number(secondaryItem.addedAt) || Infinity
+      ) === Infinity
+        ? Date.now()
+        : Math.min(
+            Number(primaryItem.addedAt) || Date.now(),
+            Number(secondaryItem.addedAt) || Date.now()
+          ),
+      updatedAt: Math.max(Number(primaryItem.updatedAt) || 0, Number(secondaryItem.updatedAt) || 0) || Date.now(),
+      completedAt: base.completedAt || other.completedAt || null,
+      dubs: mergeDubLists(secondaryItem.dubs, primaryItem.dubs),
     };
+  };
+
+  const hydrateRemoteItem = (remoteItem) => {
+    const localCopy = localItemById.get(remoteItem.id);
+    return localCopy ? mergeItemPair(remoteItem, localCopy) : remoteItem;
   };
 
   const localOwnedById = new Map(
@@ -295,36 +342,28 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
 
   const mergedOwned = [];
   const seenIds = new Set();
-  let shouldPushLocal = false;
+  let shouldPushLocal = deletedSet.size > 0;
 
-  // 1. Merge playlists present on server (prefer newer updatedAt, always keep local blobs/r2Keys)
+  // 1. Merge playlists present on server (newest updatedAt wins, preserving local offline blobs & r2Keys)
   for (const [id, remotePl] of serverOwnedById.entries()) {
     seenIds.add(id);
     const localPl = localOwnedById.get(id);
     if (!localPl) {
       mergedOwned.push({
         ...remotePl,
-        items: remotePl.items.map(mergeItemWithLocal),
+        items: remotePl.items.map(hydrateRemoteItem),
       });
     } else if ((localPl.updatedAt || 0) > (remotePl.updatedAt || 0)) {
-      // Local is newer -> keep local structure but absorb any remote r2Key updates
+      // Local playlist is strictly newer -> keep local metadata & item order, absorb any remote r2Keys/dubs
       const remoteItemMap = new Map(remotePl.items.map((i) => [i.id, i]));
       mergedOwned.push({
         ...localPl,
-        items: localPl.items.map((item) => {
-          const r = remoteItemMap.get(item.id);
-          return r
-            ? {
-                ...item,
-                r2Key: item.r2Key || r.r2Key || null,
-                lastPosition: Math.max(item.lastPosition || 0, r.lastPosition || 0),
-              }
-            : item;
-        }),
+        items: localPl.items.map((item) => mergeItemPair(item, remoteItemMap.get(item.id))),
       });
       shouldPushLocal = true;
     } else {
-      // Server is newer or equal -> adopt server order/items, preserve local offline blobs & any local-only items
+      // Server playlist is newer or equal -> adopt server metadata & item order, keep local offline flags + purely local files
+      const localItemMap = new Map(localPl.items.map((i) => [i.id, i]));
       const remoteIds = new Set(remotePl.items.map((i) => i.id));
       const localOnlyOffline = localPl.items.filter(
         (i) => !remoteIds.has(i.id) && i.isOfflineReady && !i.sourceUrl && !i.r2Key
@@ -335,7 +374,12 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
         sourcePlaylistId: remotePl.sourcePlaylistId || localPl.sourcePlaylistId || null,
         lastSyncedAt: Math.max(remotePl.lastSyncedAt || 0, localPl.lastSyncedAt || 0) || null,
         sortBy: remotePl.sortBy || localPl.sortBy || 'custom',
-        items: [...remotePl.items.map(mergeItemWithLocal), ...localOnlyOffline],
+        items: [
+          ...remotePl.items.map((rItem) =>
+            mergeItemPair(rItem, localItemMap.get(rItem.id) || localItemById.get(rItem.id))
+          ),
+          ...localOnlyOffline,
+        ],
       });
     }
   }
@@ -359,7 +403,7 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists) {
   const mergedShared = serverShared.map((pl) => ({
     ...pl,
     isOwner: false,
-    items: pl.items.map(mergeItemWithLocal),
+    items: pl.items.map(hydrateRemoteItem),
   }));
 
   return {
@@ -435,8 +479,18 @@ export default function App() {
   const [auth, setAuth] = useState(() => getSavedAuth());
   const [authRequired, setAuthRequired] = useState(false);
   const [r2Configured, setR2Configured] = useState(false);
+  const [r2MissingEnvVars, setR2MissingEnvVars] = useState([]);
   const [r2Transfer, setR2Transfer] = useState(null); // null | { itemId, type: 'upload'|'download', pct }
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'synced' | 'error'
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState(null);
+  const [deletedPlaylistIds, setDeletedPlaylistIds] = useState(() =>
+    Array.isArray(initialLocal?.deletedPlaylistIds) ? initialLocal.deletedPlaylistIds : []
+  );
+  const deletedPlaylistIdsRef = useRef(deletedPlaylistIds);
+  deletedPlaylistIdsRef.current = deletedPlaylistIds;
   const initialServerSyncDoneRef = useRef(false);
+  const pullInFlightRef = useRef(false);
+  const lastFocusPullAtRef = useRef(0);
 
   const [workspaceId, setWorkspaceId] = useState(initialLocal?.workspaceId || 'default');
   const [playlists, setPlaylists] = useState(
@@ -509,17 +563,15 @@ export default function App() {
   const [localImportProgress, setLocalImportProgress] = useState(null); // null | { current, total, fileName }
   const isImportingLocal = Boolean(localImportProgress);
 
-  // Single-item sidecar extraction state
-  const [extractingItemId, setExtractingItemId] = useState(null);
-  const [extractProgress, setExtractProgress] = useState(null);
-  const [extractError, setExtractError] = useState(null); // null | { itemId, message }
-
-  // Sequential offline playlist download state
+  // Unified sequential Sidecar download queue state (single-item & bulk downloads share 1 queue!)
+  const [sidecarQueue, setSidecarQueue] = useState([]);
   const [batchDownload, setBatchDownload] = useState(null);
   const [batchErrors, setBatchErrors] = useState({});
+  const [extractError, setExtractError] = useState(null); // null | { itemId, message }
+  const [bulkProgress, setBulkProgress] = useState(null); // null | { type, current, total, label }
   const playlistDownloaderRef = useRef(null);
   if (!playlistDownloaderRef.current) {
-    playlistDownloaderRef.current = new SequentialPlaylistDownloader();
+    playlistDownloaderRef.current = new UnifiedSidecarQueue();
   }
 
   const [isRefreshingApp, setIsRefreshingApp] = useState(false);
@@ -604,7 +656,7 @@ export default function App() {
     return /[?&]list=[a-zA-Z0-9_-]{8,}/i.test(trimmed);
   }, [urlInput]);
 
-  // Helper: update a single item consistently across ALL playlists and history (bumping updatedAt on owned playlists)
+  // Helper: update a single item consistently across ALL playlists and history (bumping updatedAt on item & owned playlists)
   const updateItemAcrossAll = useCallback((itemId, updater) => {
     const now = Date.now();
     setPlaylists((prev) =>
@@ -613,7 +665,8 @@ export default function App() {
         const nextItems = pl.items.map((item) => {
           if (item.id === itemId) {
             changed = true;
-            return updater(item);
+            const updated = updater(item);
+            return { ...updated, updatedAt: updated.updatedAt || now };
           }
           return item;
         });
@@ -623,7 +676,9 @@ export default function App() {
       })
     );
     setHistoryItems((prev) =>
-      prev.map((item) => (item.id === itemId ? updater(item) : item))
+      prev.map((item) =>
+        item.id === itemId ? { ...updater(item), updatedAt: now } : item
+      )
     );
   }, []);
 
@@ -648,6 +703,7 @@ export default function App() {
         JSON.stringify({
           workspaceId,
           playlists,
+          deletedPlaylistIds,
           activePlaylistId,
           history: historyItems,
           activeItemId,
@@ -671,6 +727,7 @@ export default function App() {
   }, [
     workspaceId,
     playlists,
+    deletedPlaylistIds,
     activePlaylistId,
     historyItems,
     activeItemId,
@@ -911,6 +968,9 @@ export default function App() {
         if (cancelled) return;
         setDbConnected(Boolean(health?.dbConnected));
         setR2Configured(Boolean(health?.r2Configured));
+        if (Array.isArray(health?.r2MissingEnvVars)) {
+          setR2MissingEnvVars(health.r2MissingEnvVars);
+        }
         setAuthRequired(Boolean(health?.authConfigured));
       })
       .catch(() => {});
@@ -941,63 +1001,100 @@ export default function App() {
     };
   }, [isOnline, auth?.token]);
 
-  // Helper to push owned playlists to MongoDB PUT /api/playlists/sync
+  // Push owned playlists + explicit deletedPlaylistIds tombstones to MongoDB PUT /api/playlists/sync
   const pushPlaylistsToServer = useCallback(
-    async (playlistArray) => {
-      if (!isOnline || !auth?.token) return;
-      const owned = (playlistArray || []).filter((pl) => pl.isOwner !== false);
+    async (playlistArray, deletedIdsOverride = null) => {
+      if (!isOnline || !auth?.token) return false;
+      if (!initialServerSyncDoneRef.current) return false; // NEVER push before initial server GET /api/playlists succeeds!
+
+      const owned = (playlistArray || playlistsRef.current || []).filter(
+        (pl) => pl && pl.isOwner !== false
+      );
+      const tombstones = Array.isArray(deletedIdsOverride)
+        ? deletedIdsOverride
+        : deletedPlaylistIdsRef.current;
+
+      setSyncStatus('syncing');
       try {
-        await authFetch('/api/playlists/sync', {
+        const res = await authFetch('/api/playlists/sync', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playlists: owned }),
+          body: JSON.stringify({
+            playlists: owned,
+            deletedPlaylistIds: tombstones,
+          }),
         });
+        if (!res.ok) {
+          setSyncStatus('error');
+          return false;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (data?.synced) {
+          setDbConnected(true);
+          setSyncStatus('synced');
+          setLastCloudSyncAt(Date.now());
+          if (tombstones.length > 0) {
+            setDeletedPlaylistIds((prev) => prev.filter((id) => !tombstones.includes(id)));
+          }
+          return true;
+        }
+        setSyncStatus('idle');
+        return false;
       } catch {
-        // Ignore offline/transient errors; localStorage remains source of truth
+        setSyncStatus('error');
+        return false;
       }
     },
     [isOnline, auth?.token]
   );
 
-  // Sync from MongoDB backend on mount / login (Offline-First Merge: NEVER wipes local playlists)
-  useEffect(() => {
-    if (!isOnline || !auth?.token) return;
-    let cancelled = false;
-    initialServerSyncDoneRef.current = false;
+  // Pull & merge remote playlists from MongoDB (used on startup, login, focus/visibilitychange, and "Sync Now")
+  const pullPlaylistsFromServer = useCallback(
+    async ({ includeState = false, notifyOnComplete = false } = {}) => {
+      if (!isOnline || !auth?.token) {
+        if (notifyOnComplete) {
+          showNotice('Offline Mode — connect to the internet to sync with MongoDB.', 'info');
+        }
+        return false;
+      }
+      if (pullInFlightRef.current) return false;
+      pullInFlightRef.current = true;
+      setSyncStatus('syncing');
 
-    async function syncFromServer() {
       try {
-        const healthRes = await fetch('/api/health');
-        const health = await healthRes.json();
-        if (!cancelled) {
+        const healthPromise = fetch('/api/health')
+          .then((r) => r.json())
+          .catch(() => null);
+        const playlistsPromise = authFetch('/api/playlists');
+        const statePromise = includeState
+          ? authFetch(`/api/state?workspaceId=${encodeURIComponent(workspaceId)}`)
+          : Promise.resolve(null);
+
+        const [health, playlistsRes, stateRes] = await Promise.all([
+          healthPromise,
+          playlistsPromise,
+          statePromise,
+        ]);
+
+        if (health) {
           setDbConnected(Boolean(health?.dbConnected));
           setR2Configured(Boolean(health?.r2Configured));
-        }
-
-        if (!health?.dbConnected) {
-          initialServerSyncDoneRef.current = true;
-          return;
-        }
-
-        const [stateRes, playlistsRes] = await Promise.all([
-          authFetch(`/api/state?workspaceId=${encodeURIComponent(workspaceId)}`),
-          authFetch('/api/playlists'),
-        ]);
-
-        if (stateRes.status === 401 || playlistsRes.status === 401) {
-          if (!cancelled) {
-            clearAuth();
-            setAuth(null);
+          if (Array.isArray(health?.r2MissingEnvVars)) {
+            setR2MissingEnvVars(health.r2MissingEnvVars);
           }
-          return;
         }
 
-        const [data, plData] = await Promise.all([
-          stateRes.json().catch(() => ({})),
-          playlistsRes.json().catch(() => ({})),
-        ]);
+        if (playlistsRes.status === 401 || stateRes?.status === 401) {
+          clearAuth();
+          setAuth(null);
+          setSyncStatus('idle');
+          return false;
+        }
 
-        if (cancelled) return;
+        const [plData, data] = await Promise.all([
+          playlistsRes.json().catch(() => ({})),
+          stateRes ? stateRes.json().catch(() => ({})) : Promise.resolve(null),
+        ]);
 
         if (data?.synced && data.settings) {
           if (data.settings.seekInterval) setSeekInterval(data.settings.seekInterval);
@@ -1022,41 +1119,110 @@ export default function App() {
             setFallbackConverterUrl(data.settings.fallbackConverterUrl);
         }
 
-        if (plData?.synced && Array.isArray(plData.playlists)) {
-          let pendingPush = null;
-          setPlaylists((prevLocal) => {
-            const { merged, shouldPushLocal } = mergeServerPlaylists(prevLocal, plData.playlists);
-            if (shouldPushLocal) pendingPush = merged;
-            return merged;
-          });
-          if (pendingPush) {
-            pushPlaylistsToServer(pendingPush);
-          }
-          if (getActiveFolderHandle()) {
-            setTimeout(() => {
-              bindFolderFilesToPlaylists().catch(() => {});
-            }, 100);
-          }
-        }
-
         if (Array.isArray(data?.items) && data.items.length > 0) {
           const remoteNormalized = data.items.map(normalizeQueueItem).filter(Boolean);
           upsertHistoryItems(remoteNormalized);
         }
-      } catch {
-        // Offline or local-only fallback
-      } finally {
-        if (!cancelled) {
-          initialServerSyncDoneRef.current = true;
-        }
-      }
-    }
 
-    syncFromServer();
-    return () => {
-      cancelled = true;
+        if (playlistsRes.ok && plData?.synced && Array.isArray(plData.playlists)) {
+          setDbConnected(true);
+          // Mark initial pull as completed BEFORE optional push so client-side push is now authorized!
+          initialServerSyncDoneRef.current = true;
+          lastFocusPullAtRef.current = Date.now();
+
+          const currentLocal = playlistsRef.current;
+          const currentTombstones = deletedPlaylistIdsRef.current;
+          const { merged, shouldPushLocal } = mergeServerPlaylists(
+            currentLocal,
+            plData.playlists,
+            currentTombstones
+          );
+
+          playlistsRef.current = merged;
+          setPlaylists(merged);
+          setActivePlaylistId((prevId) =>
+            merged.some((p) => p.id === prevId) ? prevId : merged[0]?.id || DEFAULT_PLAYLIST_ID
+          );
+
+          if (shouldPushLocal) {
+            await pushPlaylistsToServer(merged, currentTombstones);
+          } else {
+            setSyncStatus('synced');
+            setLastCloudSyncAt(Date.now());
+          }
+
+          if (getActiveFolderHandle()) {
+            setTimeout(() => {
+              bindFolderFilesToPlaylists().catch(() => {});
+            }, 80);
+          }
+
+          if (notifyOnComplete) {
+            showNotice(
+              `Synced ${merged.length} playlist${merged.length === 1 ? '' : 's'} with MongoDB Cloud!`,
+              'success'
+            );
+          }
+          return true;
+        }
+
+        setSyncStatus('error');
+        if (notifyOnComplete) {
+          showNotice('Could not reach MongoDB playlist sync — retry shortly.', 'error');
+        }
+        return false;
+      } catch {
+        setSyncStatus('error');
+        if (notifyOnComplete) {
+          showNotice('Cloud sync failed — check your internet connection.', 'error');
+        }
+        return false;
+      } finally {
+        pullInFlightRef.current = false;
+      }
+    },
+    [
+      isOnline,
+      auth?.token,
+      workspaceId,
+      activeItemId,
+      sidecarUrl,
+      sidecarApiKey,
+      upsertHistoryItems,
+      pushPlaylistsToServer,
+      bindFolderFilesToPlaylists,
+      showNotice,
+    ]
+  );
+
+  // 1) Initial authenticated app load & login: ALWAYS pull GET /api/playlists BEFORE allowing any PUT
+  useEffect(() => {
+    if (!isOnline || !auth?.token) return;
+    initialServerSyncDoneRef.current = false;
+    pullPlaylistsFromServer({ includeState: true, notifyOnComplete: false });
+  }, [workspaceId, isOnline, auth?.token]);
+
+  // 2) Cross-device auto-refresh on window focus & tab visibilitychange (throttled to 15s)
+  useEffect(() => {
+    if (!isOnline || !auth?.token) return;
+    const maybePullOnFocus = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFocusPullAtRef.current < 15_000) return;
+      lastFocusPullAtRef.current = Date.now();
+      pullPlaylistsFromServer({ includeState: false, notifyOnComplete: false });
     };
-  }, [workspaceId, isOnline, auth?.token, pushPlaylistsToServer]);
+
+    window.addEventListener('focus', maybePullOnFocus);
+    document.addEventListener('visibilitychange', maybePullOnFocus);
+    return () => {
+      window.removeEventListener('focus', maybePullOnFocus);
+      document.removeEventListener('visibilitychange', maybePullOnFocus);
+    };
+  }, [isOnline, auth?.token, pullPlaylistsFromServer]);
+
+  const handleManualSyncNow = useCallback(async () => {
+    await pullPlaylistsFromServer({ includeState: false, notifyOnComplete: true });
+  }, [pullPlaylistsFromServer]);
 
   const syncSettingsToServer = useCallback(
     (patch) => {
@@ -1070,14 +1236,15 @@ export default function App() {
     [workspaceId, isOnline, auth?.token]
   );
 
-  // Debounced (1.5s) automatic PUT /api/playlists/sync whenever owned playlists change
+  // Debounced (1.5s) automatic PUT /api/playlists/sync whenever owned playlists or deleted tombstones change
+  // STRICTLY gated behind initialServerSyncDoneRef.current === true!
   useEffect(() => {
-    if (!isOnline || !dbConnected || !auth?.token || !initialServerSyncDoneRef.current) return;
+    if (!isOnline || !auth?.token || !initialServerSyncDoneRef.current) return;
     const timer = setTimeout(() => {
-      pushPlaylistsToServer(playlists);
+      pushPlaylistsToServer(playlists, deletedPlaylistIds);
     }, 1500);
     return () => clearTimeout(timer);
-  }, [playlists, isOnline, dbConnected, auth?.token, pushPlaylistsToServer]);
+  }, [playlists, deletedPlaylistIds, isOnline, auth?.token, pushPlaylistsToServer]);
 
   const syncItemToServer = useCallback(
     (item) => {
@@ -1420,6 +1587,7 @@ export default function App() {
         updatedAt: now,
         items: [],
       };
+      setDeletedPlaylistIds((prev) => prev.filter((delId) => delId !== id));
       setPlaylists((prev) => [...prev, newPlaylist]);
       setActivePlaylistId(id);
       showNotice(`Created playlist "${newPlaylist.name}"`, 'success');
@@ -1499,16 +1667,25 @@ export default function App() {
 
   const handleDeletePlaylist = useCallback(
     (playlistId) => {
+      let actuallyDeleted = false;
       setPlaylists((prev) => {
         const ownedCount = prev.filter((pl) => pl.isOwner !== false).length;
         if (ownedCount <= 1) return prev;
         const remaining = prev.filter((pl) => pl.id !== playlistId);
-        if (activePlaylistId === playlistId && remaining[0]) {
-          setActivePlaylistId(remaining[0].id);
+        if (remaining.length !== prev.length) {
+          actuallyDeleted = true;
+          if (activePlaylistId === playlistId && remaining[0]) {
+            setActivePlaylistId(remaining[0].id);
+          }
         }
         return remaining;
       });
-      showNotice('Deleted playlist', 'info');
+      if (actuallyDeleted) {
+        setDeletedPlaylistIds((prev) =>
+          prev.includes(playlistId) ? prev : [...prev, playlistId]
+        );
+        showNotice('Deleted playlist', 'info');
+      }
     },
     [activePlaylistId, showNotice]
   );
@@ -1767,7 +1944,109 @@ export default function App() {
     [showNotice, updateItemAcrossAll]
   );
 
-  // Pull a single YouTube lecture via the user's private Home Sidecar straight into IndexedDB
+  // --- Unified Automatic Sequential Sidecar Queue (Single-Click & Bulk Share One Engine!) ---
+  const activeItemIdRef = useRef(activeItemId);
+  activeItemIdRef.current = activeItemId;
+
+  playlistDownloaderRef.current.configure({
+    getSidecarConfig: () => ({ sidecarUrl, sidecarApiKey }),
+    getPrimarySubLang: () => preferredCaptionLang || 'en',
+    checkStorageCap: ensureStorageUnderCap,
+    onStorageCapReached: (msg) => {
+      showNotice(msg || 'Storage cap reached — paused remaining downloads', 'info');
+    },
+    onPreflightFailed: (message) => {
+      showNotice(message, 'error');
+    },
+    onToast: (message, type = 'info') => {
+      showNotice(message, type);
+    },
+    onQueueChange: (snapshot, summary) => {
+      setSidecarQueue(snapshot);
+      setBatchDownload(summary);
+    },
+    onItemComplete: (entry, upgradePatch, meta) => {
+      updateItemAcrossAll(entry.itemId, (existing) => ({
+        ...existing,
+        ...upgradePatch,
+      }));
+      setBatchErrors((prev) => {
+        if (!prev[entry.itemId]) return prev;
+        const next = { ...prev };
+        delete next[entry.itemId];
+        return next;
+      });
+      setExtractError((prev) => (prev?.itemId === entry.itemId ? null : prev));
+
+      if (meta?.autoPlay || activeItemIdRef.current === entry.itemId) {
+        setActiveItemId(entry.itemId);
+        setTimeout(() => {
+          playerRef.current?.play?.();
+        }, 250);
+      }
+    },
+    onItemError: (entry, errorMessage) => {
+      setExtractError({ itemId: entry.itemId, message: errorMessage });
+      setBatchErrors((prev) => ({ ...prev, [entry.itemId]: errorMessage }));
+      showNotice(errorMessage, 'error');
+    },
+    onBatchFinished: ({ completed, failed, cancelled }) => {
+      if (cancelled) {
+        showNotice(
+          completed > 0
+            ? `Download queue stopped — ${completed} completed lecture${
+                completed === 1 ? '' : 's'
+              } saved offline.`
+            : 'Download queue cancelled.',
+          'info'
+        );
+      } else if (completed > 0 && failed > 0) {
+        showNotice(
+          `Saved ${completed} lecture${completed === 1 ? '' : 's'} offline (${failed} failed).`,
+          'info'
+        );
+      } else if (completed > 1) {
+        showNotice(`Downloaded ${completed} lectures for offline study!`, 'success');
+      } else if (completed === 1) {
+        showNotice('Lecture saved offline & ready to play!', 'success');
+      }
+    },
+  });
+
+  // Derive active single-player extraction indicators directly from the unified queue
+  const activeQueueEntryForPlayer = useMemo(() => {
+    if (!activeItemId) return null;
+    return sidecarQueue.find((e) => e.itemId === activeItemId) || null;
+  }, [sidecarQueue, activeItemId]);
+
+  const extractingItemId = activeQueueEntryForPlayer ? activeQueueEntryForPlayer.itemId : null;
+  const extractProgress = useMemo(() => {
+    if (!activeQueueEntryForPlayer) return null;
+    if (activeQueueEntryForPlayer.status === 'queued') {
+      return {
+        phase: `Queued in Sidecar (#${activeQueueEntryForPlayer.position || 2})...`,
+        state: 'queued',
+        percent: 0,
+        pct: null,
+        speed: null,
+        eta: null,
+        receivedBytes: 0,
+        totalBytes: 0,
+      };
+    }
+    return {
+      phase: activeQueueEntryForPlayer.progress?.phase || 'Downloading...',
+      state: activeQueueEntryForPlayer.status,
+      percent: activeQueueEntryForPlayer.progress?.pct ?? 0,
+      pct: activeQueueEntryForPlayer.progress?.pct ?? null,
+      speed: activeQueueEntryForPlayer.progress?.speed || null,
+      eta: activeQueueEntryForPlayer.progress?.eta || null,
+      receivedBytes: activeQueueEntryForPlayer.progress?.receivedBytes || 0,
+      totalBytes: activeQueueEntryForPlayer.progress?.totalBytes || 0,
+    };
+  }, [activeQueueEntryForPlayer]);
+
+  // Clicking "Sidecar" on any item ALWAYS auto-queues sequentially without interrupting active downloads!
   const handleFetchViaSidecar = useCallback(
     async (targetItem, format = 'mp4', qualityOverride = null) => {
       const url = getExternalUrl(targetItem);
@@ -1777,8 +2056,6 @@ export default function App() {
       }
 
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
-
-      setExtractingItemId(targetItem.id);
       setExtractError((prev) => (prev?.itemId === targetItem.id ? null : prev));
       setBatchErrors((prev) => {
         if (!prev[targetItem.id]) return prev;
@@ -1786,153 +2063,56 @@ export default function App() {
         delete next[targetItem.id];
         return next;
       });
-      setExtractProgress({
-        phase: 'Starting yt-dlp...',
-        state: 'queued',
-        percent: 0,
-        pct: null,
-        speed: null,
-        eta: null,
-        receivedBytes: 0,
-        totalBytes: 0,
+
+      await playlistDownloaderRef.current.enqueue(targetItem, {
+        playlistId: activePlaylist.id,
+        format,
+        quality: effectiveQuality,
+        autoPlayOnComplete: activeItemIdRef.current === targetItem.id,
       });
-      showNotice(
-        `Starting ${format.toUpperCase()}${
-          format === 'mp4' ? ` (${effectiveQuality === 'max' ? 'Max HD' : effectiveQuality})` : ''
-        } extraction on Home Sidecar...`,
-        'info'
-      );
-      try {
-        const result = await extractViaSidecar({
-          baseUrl: sidecarUrl,
-          apiKey: sidecarApiKey,
-          url,
-          format,
-          quality: effectiveQuality,
-          onProgress: (prog) => setExtractProgress(prog),
-        });
-
-        setExtractProgress({
-          phase: 'Saving to device...',
-          state: 'saving',
-          percent: 100,
-          pct: 100,
-          speed: null,
-          eta: null,
-          receivedBytes: result.sizeBytes,
-          totalBytes: result.sizeBytes,
-        });
-
-        const fileLike = new File([result.blob], result.fileName, { type: result.mimeType });
-        await handleReplaceWithLocalFile(
-          targetItem,
-          fileLike,
-          result.subtitles || [],
-          result.resolution || null,
-          result.title || null
-        );
-        setTimeout(() => {
-          playerRef.current?.play?.();
-        }, 250);
-      } catch (err) {
-        const message = err?.message || 'Sidecar extraction failed.';
-        setExtractError({ itemId: targetItem.id, message });
-        setBatchErrors((prev) => ({ ...prev, [targetItem.id]: message }));
-        showNotice(message, 'error');
-      } finally {
-        setExtractingItemId(null);
-        setExtractProgress(null);
-      }
     },
-    [
-      sidecarConfigured,
-      sidecarUrl,
-      sidecarApiKey,
-      videoQuality,
-      handleReplaceWithLocalFile,
-      showNotice,
-    ]
+    [sidecarConfigured, videoQuality, activePlaylist.id, showNotice]
   );
 
-  // --- Sequential Offline Playlist Downloader ---
+  const handleCancelQueuedDownload = useCallback((itemId) => {
+    playlistDownloaderRef.current.removeItem(itemId);
+  }, []);
+
   const handleStartPlaylistDownload = useCallback(
     async (playlist, format = 'mp4', qualityOverride = null) => {
       if (!playlist) return;
-      const downloader = playlistDownloaderRef.current;
-      if (downloader.isRunning()) {
-        showNotice('A playlist download is already in progress.', 'info');
+      if (!sidecarConfigured) {
+        showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
         return;
       }
-
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
-
-      const result = await downloader.start({
+      const res = await playlistDownloaderRef.current.enqueue(playlist.items || [], {
         playlistId: playlist.id,
-        items: playlist.items,
         format,
         quality: effectiveQuality,
-        primarySubLang: preferredCaptionLang || 'en',
-        sidecarUrl,
-        sidecarApiKey,
-        onPreflightFailed: (message) => {
-          showNotice(message, 'error');
-        },
-        onStateUpdate: (state) => {
-          setBatchDownload(state);
-        },
-        onItemComplete: (item, upgradePatch) => {
-          updateItemAcrossAll(item.id, (existing) => ({
-            ...existing,
-            ...upgradePatch,
-          }));
-          setBatchErrors((prev) => {
-            if (!prev[item.id]) return prev;
-            const next = { ...prev };
-            delete next[item.id];
-            return next;
-          });
-        },
-        onItemError: (item, errorMessage) => {
-          setBatchErrors((prev) => ({ ...prev, [item.id]: errorMessage }));
-        },
       });
-
-      if (!result?.started) {
-        if (result?.reason === 'nothing_to_download') {
-          showNotice('All lectures in this playlist are already Offline Ready!', 'success');
-        }
-        return;
-      }
-
-      if (result.cancelled) {
-        showNotice(
-          result.completed > 0
-            ? `Download cancelled — ${result.completed} completed lecture${
-                result.completed === 1 ? '' : 's'
-              } saved offline.`
-            : 'Playlist download cancelled.',
-          'info'
-        );
-      } else if (result.failed > 0) {
-        showNotice(
-          `Saved ${result.completed} of ${result.total} lectures offline (${result.failed} failed).`,
-          'info'
-        );
-      } else if (result.completed > 0) {
-        showNotice(
-          `Downloaded all ${result.completed} lectures in "${playlist.name}" for offline playback!`,
-          'success'
-        );
+      if (res?.reason === 'nothing_to_download' && res?.added === 0) {
+        showNotice('All eligible lectures in this playlist are already Offline Ready or queued!', 'info');
       }
     },
-    [
-      sidecarUrl,
-      sidecarApiKey,
-      videoQuality,
-      preferredCaptionLang,
-      showNotice,
-      updateItemAcrossAll,
-    ]
+    [sidecarConfigured, videoQuality, showNotice]
+  );
+
+  const handleBulkDownloadSelected = useCallback(
+    async (selectedList, format = 'mp4', qualityOverride = null) => {
+      if (!Array.isArray(selectedList) || selectedList.length === 0) return;
+      if (!sidecarConfigured) {
+        showNotice('Configure your Home Sidecar URL & API key in Settings first.', 'error');
+        return;
+      }
+      const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
+      await playlistDownloaderRef.current.enqueue(selectedList, {
+        playlistId: activePlaylist.id,
+        format,
+        quality: effectiveQuality,
+      });
+    },
+    [sidecarConfigured, videoQuality, activePlaylist.id, showNotice]
   );
 
   const handleTogglePausePlaylistDownload = useCallback(() => {
@@ -1940,15 +2120,13 @@ export default function App() {
     if (!downloader.isRunning()) return;
     if (downloader.isPaused()) {
       downloader.resume();
-      setBatchDownload((prev) => (prev ? { ...prev, status: 'downloading' } : null));
     } else {
       downloader.pause();
-      setBatchDownload((prev) => (prev ? { ...prev, status: 'paused' } : null));
     }
   }, []);
 
   const handleCancelPlaylistDownload = useCallback(() => {
-    playlistDownloaderRef.current.cancel();
+    playlistDownloaderRef.current.cancelAll();
   }, []);
 
   // --- Live YouTube Playlist Sync (Safe Merge + Orientation Matching + Storage-Safe Auto-Download) ---
@@ -2081,44 +2259,16 @@ export default function App() {
             'success'
           );
 
-          // Optional Storage-Safe Auto-Download for brand-new episodes via Home Sidecar
+          // Optional Storage-Safe Auto-Download for brand-new episodes via Unified Sidecar Queue
           if (currentPl.autoDownloadNew && sidecarConfigured) {
-            const downloader = playlistDownloaderRef.current;
-            if (!downloader.isRunning()) {
-              const dlFormat = currentPl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4';
-              downloader.start({
-                playlistId: currentPl.id,
-                items: newlyAdded,
-                onlyItemIds: newlyAdded.map((i) => i.id),
-                format: dlFormat,
-                quality: videoQuality,
-                sidecarUrl,
-                sidecarApiKey,
-                silentPreflight: true,
-                checkStorageCap: ensureStorageUnderCap,
-                onStorageCapReached: (msg) => {
-                  showNotice(msg || 'Storage cap reached — skipped auto-download', 'info');
-                },
-                onStateUpdate: (state) => {
-                  setBatchDownload(state);
-                },
-                onItemComplete: (item, upgradePatch) => {
-                  updateItemAcrossAll(item.id, (existing) => ({
-                    ...existing,
-                    ...upgradePatch,
-                  }));
-                  setBatchErrors((prev) => {
-                    if (!prev[item.id]) return prev;
-                    const next = { ...prev };
-                    delete next[item.id];
-                    return next;
-                  });
-                },
-                onItemError: (item, errorMessage) => {
-                  setBatchErrors((prev) => ({ ...prev, [item.id]: errorMessage }));
-                },
-              });
-            }
+            const dlFormat = currentPl.autoDownloadFormat === 'mp3' ? 'mp3' : 'mp4';
+            playlistDownloaderRef.current.enqueue(newlyAdded, {
+              playlistId: currentPl.id,
+              format: dlFormat,
+              quality: videoQuality,
+              silentPreflight: true,
+              silentToast: true,
+            });
           }
         } else if (manual) {
           showNotice(`"${currentPl.name}" is already up to date.`, 'info');
@@ -2572,10 +2722,47 @@ export default function App() {
     }
   };
 
-  // --- Cloudflare R2 Cloud Vault Handlers ---
+  // --- Cloudflare R2 Cloud Vault & Selective Bulk Storage Handlers ---
+  const verifyR2ReadyOrNotify = useCallback(async () => {
+    if (!isOnline) {
+      showNotice('Connect to the internet to upload to Cloudflare R2 Cloud Vault.', 'error');
+      return false;
+    }
+    if (!auth?.token) {
+      showNotice('Sign in first to upload to Cloudflare R2 Cloud Vault.', 'error');
+      return false;
+    }
+    if (r2Configured) return true;
+
+    // Live diagnostic check against GET /api/r2/status
+    const status = await checkR2Status();
+    if (status.configured) {
+      setR2Configured(true);
+      setR2MissingEnvVars([]);
+      return true;
+    }
+
+    const missing =
+      status.missingEnvVars?.length > 0
+        ? status.missingEnvVars
+        : r2MissingEnvVars.length > 0
+        ? r2MissingEnvVars
+        : ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME'];
+    setR2Configured(false);
+    setR2MissingEnvVars(missing);
+    showNotice(
+      `Cloudflare R2 is not configured on the server yet (missing ${missing.join(', ')} in server .env).`,
+      'error'
+    );
+    return false;
+  }, [isOnline, auth?.token, r2Configured, r2MissingEnvVars, showNotice]);
+
   const handleUploadToR2 = useCallback(
     async (item) => {
-      if (!item || !isOnline || !auth?.token) return;
+      if (!item) return;
+      const ready = await verifyR2ReadyOrNotify();
+      if (!ready) return;
+
       setR2Transfer({ itemId: item.id, type: 'upload', pct: 0 });
       showNotice(`Uploading "${item.title}" to Cloud Vault...`, 'info');
       try {
@@ -2583,20 +2770,238 @@ export default function App() {
           item,
           onProgress: ({ pct }) => setR2Transfer({ itemId: item.id, type: 'upload', pct }),
         });
-        updateItemAcrossAll(item.id, (i) => ({
-          ...i,
-          r2Key,
-          mimeType: mimeType || i.mimeType,
-          sizeBytes: sizeBytes || i.sizeBytes,
-        }));
-        showNotice(`Saved "${item.title}" to Cloudflare R2 Cloud Vault!`, 'success');
+
+        const now = Date.now();
+        let nextPlaylistsSnapshot = null;
+        setPlaylists((prev) => {
+          const updated = prev.map((pl) => {
+            let changed = false;
+            const nextItems = pl.items.map((i) => {
+              if (i.id !== item.id) return i;
+              changed = true;
+              return {
+                ...i,
+                r2Key,
+                mimeType: mimeType || i.mimeType,
+                sizeBytes: sizeBytes || i.sizeBytes,
+                updatedAt: now,
+              };
+            });
+            return changed
+              ? { ...pl, items: nextItems, updatedAt: pl.isOwner !== false ? now : pl.updatedAt }
+              : pl;
+          });
+          nextPlaylistsSnapshot = updated;
+          return updated;
+        });
+
+        setHistoryItems((prev) =>
+          prev.map((i) =>
+            i.id === item.id
+              ? {
+                  ...i,
+                  r2Key,
+                  mimeType: mimeType || i.mimeType,
+                  sizeBytes: sizeBytes || i.sizeBytes,
+                  updatedAt: now,
+                }
+              : i
+          )
+        );
+
+        // Immediately sync to MongoDB so other devices/friends see "Cloud Ready" right away!
+        if (nextPlaylistsSnapshot) {
+          playlistsRef.current = nextPlaylistsSnapshot;
+          await pushPlaylistsToServer(nextPlaylistsSnapshot);
+        }
+
+        showNotice(`Saved "${item.title}" to Cloudflare R2 Cloud Vault & synced!`, 'success');
       } catch (err) {
         showNotice(err?.message || 'Cloud Vault upload failed.', 'error');
       } finally {
         setR2Transfer(null);
       }
     },
-    [isOnline, auth?.token, showNotice, updateItemAcrossAll]
+    [verifyR2ReadyOrNotify, showNotice, pushPlaylistsToServer]
+  );
+
+  // Bulk Save to Device Folder: writes checked IndexedDB items (+ captions & dubs) directly to disk
+  const handleBulkSaveToFolder = useCallback(
+    async (selectedItems) => {
+      if (!Array.isArray(selectedItems) || selectedItems.length === 0) return;
+
+      if (!isFolderStorageSupported()) {
+        showNotice(
+          'Direct Device Folder linking requires Chrome or Edge (Desktop/Android). Use "Save to Files" on Safari/Firefox.',
+          'info'
+        );
+        return;
+      }
+
+      let dir = getActiveFolderHandle();
+      let folderName = folderStatus?.folderName || 'StudyMedia';
+
+      if (!dir) {
+        try {
+          const status = folderStatus?.linked
+            ? await reconnectDeviceFolder()
+            : await pickAndLinkDeviceFolder();
+          setFolderStatus({
+            supported: status.supported,
+            linked: status.linked,
+            folderName: status.folderName,
+            permission: status.permission,
+          });
+          if (status.permission !== 'granted' || !status.handle) {
+            showNotice('Folder write permission is required to save lectures to disk.', 'error');
+            return;
+          }
+          dir = status.handle;
+          folderName = status.folderName || folderName;
+        } catch (err) {
+          if (err?.name !== 'AbortError') {
+            showNotice(err?.message || 'Could not link Device Study Folder.', 'error');
+          }
+          return;
+        }
+      }
+
+      let savedCount = 0;
+      let failedCount = 0;
+
+      try {
+        for (let idx = 0; idx < selectedItems.length; idx++) {
+          const item = selectedItems[idx];
+          setBulkProgress({
+            type: 'folder',
+            current: idx + 1,
+            total: selectedItems.length,
+            label: `Saving "${item.title || item.id}" to ${folderName}...`,
+          });
+
+          try {
+            const patch = await migrateIndexedDbItemToFolder(
+              item,
+              { getMediaFile, deleteMediaFile },
+              dir
+            );
+            updateItemAcrossAll(item.id, (existing) => ({
+              ...existing,
+              ...patch,
+            }));
+            savedCount += 1;
+          } catch (err) {
+            failedCount += 1;
+            showNotice(err?.message || `Failed to save "${item.title}" to folder.`, 'error');
+          }
+        }
+
+        if (savedCount > 0) {
+          showNotice(
+            `Saved ${savedCount} lecture${
+              savedCount === 1 ? '' : 's'
+            } directly to Study Folder "${folderName}"${
+              failedCount > 0 ? ` (${failedCount} failed)` : '!'
+            }`,
+            'success'
+          );
+        }
+      } finally {
+        setBulkProgress(null);
+      }
+    },
+    [folderStatus, updateItemAcrossAll, showNotice]
+  );
+
+  // Bulk Save to Cloud: sequentially uploads checked offline items (Folder or IndexedDB) to Cloudflare R2
+  const handleBulkSaveToCloud = useCallback(
+    async (selectedItems) => {
+      if (!Array.isArray(selectedItems) || selectedItems.length === 0) return;
+      const ready = await verifyR2ReadyOrNotify();
+      if (!ready) return;
+
+      let uploadedCount = 0;
+      let failedCount = 0;
+      let latestSnapshot = null;
+
+      try {
+        for (let idx = 0; idx < selectedItems.length; idx++) {
+          const item = selectedItems[idx];
+          setBulkProgress({
+            type: 'cloud',
+            current: idx + 1,
+            total: selectedItems.length,
+            label: `Uploading "${item.title || item.id}" (0%)...`,
+          });
+          setR2Transfer({ itemId: item.id, type: 'upload', pct: 0 });
+
+          try {
+            const { r2Key, mimeType, sizeBytes } = await uploadLocalItemToR2({
+              item,
+              onProgress: ({ pct }) => {
+                setR2Transfer({ itemId: item.id, type: 'upload', pct });
+                setBulkProgress({
+                  type: 'cloud',
+                  current: idx + 1,
+                  total: selectedItems.length,
+                  label: `Uploading "${item.title || item.id}" (${pct ?? 0}%)...`,
+                });
+              },
+            });
+
+            const now = Date.now();
+            setPlaylists((prev) => {
+              const updated = prev.map((pl) => {
+                let changed = false;
+                const nextItems = pl.items.map((i) => {
+                  if (i.id !== item.id) return i;
+                  changed = true;
+                  return {
+                    ...i,
+                    r2Key,
+                    mimeType: mimeType || i.mimeType,
+                    sizeBytes: sizeBytes || i.sizeBytes,
+                    updatedAt: now,
+                  };
+                });
+                return changed
+                  ? {
+                      ...pl,
+                      items: nextItems,
+                      updatedAt: pl.isOwner !== false ? now : pl.updatedAt,
+                    }
+                  : pl;
+              });
+              latestSnapshot = updated;
+              return updated;
+            });
+
+            uploadedCount += 1;
+          } catch (err) {
+            failedCount += 1;
+            showNotice(err?.message || `Failed to upload "${item.title}".`, 'error');
+          }
+        }
+
+        if (latestSnapshot) {
+          playlistsRef.current = latestSnapshot;
+          await pushPlaylistsToServer(latestSnapshot);
+        }
+
+        if (uploadedCount > 0) {
+          showNotice(
+            `Uploaded ${uploadedCount} lecture${
+              uploadedCount === 1 ? '' : 's'
+            } to Cloudflare R2 Cloud Vault${failedCount > 0 ? ` (${failedCount} failed)` : '!'}`,
+            'success'
+          );
+        }
+      } finally {
+        setR2Transfer(null);
+        setBulkProgress(null);
+      }
+    },
+    [verifyR2ReadyOrNotify, pushPlaylistsToServer, showNotice]
   );
 
   const handleSaveR2Offline = useCallback(
@@ -3250,10 +3655,11 @@ export default function App() {
     r2Configured,
     r2Transfer,
     fallbackConverterUrl,
-    extractingItemId,
     localImportProgress,
+    sidecarQueue,
     batchDownload,
     batchErrors,
+    bulkProgress,
     syncingPlaylistIds,
     folderStatus,
     onReconnectDeviceFolder: handleReconnectDeviceFolder,
@@ -3276,9 +3682,13 @@ export default function App() {
     onMoveQueueItem: handleMoveQueueItem,
     onReplaceWithLocalFile: handleReplaceWithLocalFile,
     onFetchViaSidecar: handleFetchViaSidecar,
+    onCancelQueuedDownload: handleCancelQueuedDownload,
     onStartPlaylistDownload: handleStartPlaylistDownload,
     onTogglePausePlaylistDownload: handleTogglePausePlaylistDownload,
     onCancelPlaylistDownload: handleCancelPlaylistDownload,
+    onBulkDownloadSelected: handleBulkDownloadSelected,
+    onBulkSaveToFolder: handleBulkSaveToFolder,
+    onBulkSaveToCloud: handleBulkSaveToCloud,
     onNotify: showNotice,
   };
 
@@ -3410,6 +3820,46 @@ export default function App() {
               >
                 <FolderCheck className="h-3.5 w-3.5" />
                 <span className="max-w-[110px] truncate">{folderStatus.folderName}</span>
+              </button>
+            )}
+
+            {/* Cross-Device MongoDB Cloud Sync Status + Manual "Sync Now" Button */}
+            {auth?.token && (
+              <button
+                type="button"
+                disabled={!isOnline || syncStatus === 'syncing'}
+                onClick={handleManualSyncNow}
+                title={
+                  !isOnline
+                    ? 'Offline Mode — changes saved locally and will sync when online'
+                    : syncStatus === 'syncing'
+                    ? 'Syncing playlists across devices...'
+                    : lastCloudSyncAt
+                    ? `Cloud Synced at ${new Date(lastCloudSyncAt).toLocaleTimeString()} — click to Sync Now`
+                    : 'Click to Sync Now with MongoDB Cloud'
+                }
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60 ${
+                  syncStatus === 'error'
+                    ? 'border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                    : syncStatus === 'syncing'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                    : syncStatus === 'synced' || dbConnected
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:border-emerald-500/50'
+                    : 'border-zinc-800 bg-obsidian-900 text-zinc-400 hover:text-white'
+                }`}
+              >
+                {syncStatus === 'syncing' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {syncStatus === 'syncing'
+                    ? 'Syncing'
+                    : syncStatus === 'error'
+                    ? 'Retry Sync'
+                    : 'Synced'}
+                </span>
               </button>
             )}
 
@@ -4047,6 +4497,9 @@ export default function App() {
         fallbackConverterUrl={fallbackConverterUrl}
         folderStatus={folderStatus}
         storagePersisted={storagePersisted}
+        syncStatus={syncStatus}
+        lastCloudSyncAt={lastCloudSyncAt}
+        onSyncNow={handleManualSyncNow}
         onLinkDeviceFolder={handleLinkDeviceFolder}
         onReconnectDeviceFolder={handleReconnectDeviceFolder}
         onUnlinkDeviceFolder={handleUnlinkDeviceFolder}

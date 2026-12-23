@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   DndContext,
   closestCenter,
@@ -51,6 +51,8 @@ import {
   ArrowUpDown,
   Pin,
   FolderOpen,
+  FolderCheck,
+  CheckSquare,
 } from 'lucide-react';
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
@@ -98,6 +100,9 @@ function SortableQueueCard({
   totalCount,
   viewMode,
   isSortable,
+  bulkMode = false,
+  isSelected = false,
+  onToggleSelect,
   isActive,
   isOnline,
   sidecarConfigured,
@@ -106,7 +111,7 @@ function SortableQueueCard({
   canManageCloudItem,
   isExpanded,
   isCopied,
-  isExtracting,
+  queueEntry = null,
   downloadError,
   onSelectVideo,
   onMoveQueueItem,
@@ -122,6 +127,7 @@ function SortableQueueCard({
   onOpenExternalConverter,
   onTriggerReplaceFile,
   onFetchViaSidecar,
+  onCancelQueuedDownload,
   videoQuality = 'max',
   tab,
 }) {
@@ -145,27 +151,61 @@ function SortableQueueCard({
   const externalUrl = getExternalUrl(item);
   const audioOnly = isAudioItem(item);
   const isDetailsView = viewMode === 'details';
+  const isFolderStored = String(item.localBlobId || '').startsWith('folder:');
   const pct =
     item.duration > 0
       ? Math.min(100, Math.round((item.lastPosition / item.duration) * 100))
       : 0;
 
+  const isActivelyDownloading =
+    queueEntry?.status === 'downloading' ||
+    queueEntry?.status === 'cooldown' ||
+    queueEntry?.status === 'backoff';
+  const isQueuedWaiting = queueEntry?.status === 'queued';
+
   return (
     <div
       ref={setNodeRef}
       style={style}
-      onClick={() => onSelectVideo(item)}
+      onClick={() => {
+        if (bulkMode && onToggleSelect) {
+          onToggleSelect(itemId);
+        } else {
+          onSelectVideo(item);
+        }
+      }}
       className={`group relative cursor-pointer rounded-xl border p-2.5 transition-colors ${
         isDragging
           ? 'border-amber-400 bg-obsidian-800 shadow-2xl ring-1 ring-amber-400/50'
+          : bulkMode && isSelected
+          ? 'border-emerald-500/80 bg-emerald-500/10 ring-1 ring-emerald-500/30'
           : isActive
           ? 'border-amber-500/80 bg-amber-500/10 shadow-[0_0_15px_rgba(245,158,11,0.12)]'
           : 'border-zinc-800/80 bg-obsidian-950/70 hover:border-zinc-700 hover:bg-obsidian-850'
-      } ${offlineLocked && !isDragging ? 'opacity-50' : ''}`}
+      } ${offlineLocked && !isDragging && !bulkMode ? 'opacity-50' : ''}`}
     >
       <div className="flex items-start gap-2">
+        {/* Bulk Select Checkbox */}
+        {bulkMode && (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect?.(itemId);
+            }}
+            className="mt-1 flex shrink-0 items-center justify-center"
+          >
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={() => {}}
+              aria-label={`Select ${item.title || itemId}`}
+              className="h-4 w-4 cursor-pointer rounded accent-emerald-500"
+            />
+          </div>
+        )}
+
         {/* Dedicated Touch-Safe Drag Handle (touchAction: none ONLY on the grip!) */}
-        {isSortable && (
+        {isSortable && !bulkMode && (
           <button
             type="button"
             {...attributes}
@@ -180,7 +220,7 @@ function SortableQueueCard({
           </button>
         )}
 
-        {/* Details View: Compact Track Number / Play Badge (gives 100% width to long titles!) */}
+        {/* Details View: Compact Track Number / Play Badge */}
         {isDetailsView ? (
           <div
             className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-[11px] font-bold ${
@@ -189,7 +229,7 @@ function SortableQueueCard({
                 : 'bg-obsidian-800/90 text-zinc-400'
             }`}
           >
-            {isExtracting ? (
+            {isActivelyDownloading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
             ) : isActive ? (
               <Play className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
@@ -219,7 +259,7 @@ function SortableQueueCard({
               </div>
             )}
 
-            {isExtracting && (
+            {isActivelyDownloading && (
               <div className="absolute inset-0 flex items-center justify-center bg-black/65">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
               </div>
@@ -257,9 +297,21 @@ function SortableQueueCard({
             </span>
 
             {item.isOfflineReady && (
-              <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-400">
-                <HardDrive className="h-2.5 w-2.5" />
-                Offline{item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
+              <span
+                title={
+                  isFolderStored
+                    ? 'Stored directly in your linked Device Study Folder'
+                    : 'Stored offline in browser IndexedDB'
+                }
+                className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-400"
+              >
+                {isFolderStored ? (
+                  <FolderCheck className="h-2.5 w-2.5" />
+                ) : (
+                  <HardDrive className="h-2.5 w-2.5" />
+                )}
+                {isFolderStored ? 'Folder' : 'Offline'}
+                {item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
               </span>
             )}
 
@@ -280,6 +332,29 @@ function SortableQueueCard({
               <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-300">
                 <Cloud className="h-2.5 w-2.5" />
                 Vault
+              </span>
+            )}
+
+            {/* Queued (#N) badge with one-tap Cancel 'X' */}
+            {isQueuedWaiting && (
+              <span
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300"
+              >
+                Queued (#{queueEntry.position || 2})
+                {onCancelQueuedDownload && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCancelQueuedDownload(itemId);
+                    }}
+                    title="Remove from download queue"
+                    className="ml-0.5 rounded p-0.5 text-amber-300 hover:bg-black/30 hover:text-white"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
               </span>
             )}
 
@@ -304,16 +379,53 @@ function SortableQueueCard({
         </div>
       </div>
 
+      {/* Live Inline Progress Bar for Actively Downloading Item */}
+      {isActivelyDownloading && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mt-2 space-y-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5"
+        >
+          <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-emerald-300">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              <span className="truncate">
+                {queueEntry.progress?.phase || 'Downloading...'}
+                {queueEntry.progress?.pct != null ? ` ${queueEntry.progress.pct}%` : ''}
+                {queueEntry.progress?.speed ? ` • ${queueEntry.progress.speed}` : ''}
+              </span>
+            </span>
+            {onCancelQueuedDownload && (
+              <button
+                type="button"
+                onClick={() => onCancelQueuedDownload(itemId)}
+                title="Cancel this download"
+                className="shrink-0 rounded p-0.5 text-zinc-400 hover:bg-red-500/20 hover:text-red-300"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-900">
+            <div
+              className="h-full rounded-full bg-emerald-400 transition-all duration-300"
+              style={{
+                width: `${Math.max(4, Math.min(100, queueEntry.progress?.pct ?? 12))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Per-item sequential download error badge */}
-      {downloadError && !item.isOfflineReady && (
+      {downloadError && !item.isOfflineReady && !queueEntry && (
         <div className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-[10px] font-medium text-red-300">
           <AlertCircle className="h-3 w-3 shrink-0" />
           <span className="truncate">{downloadError}</span>
         </div>
       )}
 
-      {/* Progress bar */}
-      {pct > 0 && (
+      {/* Playback watch progress bar */}
+      {pct > 0 && !isActivelyDownloading && (
         <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
           <div
             className="h-full rounded-full bg-amber-400 transition-all"
@@ -322,213 +434,221 @@ function SortableQueueCard({
         </div>
       )}
 
-      {/* Compact Non-Overlapping Footer Action Row (Online Copy/Sidecar, Cloud Vault, & Reorder/Delete) */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/60 pt-1.5"
-      >
-        <div className="flex flex-wrap items-center gap-1">
-          {/* Online item actions */}
-          {!item.isOfflineReady && externalUrl && (
-            <>
+      {/* Compact Non-Overlapping Footer Action Row */}
+      {!bulkMode && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/60 pt-1.5"
+        >
+          <div className="flex flex-wrap items-center gap-1">
+            {/* Online item actions */}
+            {!item.isOfflineReady && externalUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => onCopyUrl(e, item)}
+                  className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
+                  title="Copy lecture URL"
+                >
+                  {isCopied ? (
+                    <>
+                      <Check className="h-2.5 w-2.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-2.5 w-2.5" />
+                      URL
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleExpand(itemId)}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    isExpanded
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-obsidian-800/90 text-zinc-300 hover:bg-obsidian-700 hover:text-white'
+                  }`}
+                  title="Download & import local offline copy"
+                >
+                  <Download className="h-2.5 w-2.5" />
+                  Local
+                </button>
+
+                {sidecarConfigured && item.sourceType === 'youtube' && !isQueuedWaiting && (
+                  <button
+                    type="button"
+                    disabled={isActivelyDownloading}
+                    onClick={() => onFetchViaSidecar?.(item, 'mp4', videoQuality)}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-60"
+                    title={`Download via Home Sidecar (${
+                      videoQuality === 'max' ? 'Max HD' : videoQuality
+                    }) — auto-queues sequentially if busy`}
+                  >
+                    {isActivelyDownloading ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Server className="h-2.5 w-2.5" />
+                    )}
+                    {isActivelyDownloading ? 'Downloading...' : 'Sidecar'}
+                  </button>
+                )}
+              </>
+            )}
+
+            {/* Local item NOT yet in Cloud Vault -> Save to Cloud Vault (always clickable to surface clear diagnostics!) */}
+            {item.isOfflineReady && !item.r2Key && onUploadToR2 && (
               <button
                 type="button"
-                onClick={(e) => onCopyUrl(e, item)}
-                className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
-                title="Copy lecture URL"
+                disabled={Boolean(r2Transfer)}
+                onClick={() => onUploadToR2(item)}
+                title={
+                  r2Configured
+                    ? 'Upload to Cloudflare R2 Cloud Vault for cross-device streaming & sharing'
+                    : 'Click to check Cloudflare R2 Cloud Vault configuration status'
+                }
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition disabled:opacity-45 ${
+                  r2Configured
+                    ? 'bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                    : 'border border-zinc-700/80 bg-obsidian-800/80 text-zinc-400 hover:border-sky-500/40 hover:text-sky-300'
+                }`}
               >
-                {isCopied ? (
+                {r2Transfer?.itemId === itemId && r2Transfer.type === 'upload' ? (
                   <>
-                    <Check className="h-2.5 w-2.5 text-emerald-400" />
-                    <span className="text-emerald-400">Copied</span>
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    {r2Transfer.pct ?? 0}%
                   </>
                 ) : (
                   <>
-                    <Copy className="h-2.5 w-2.5" />
-                    URL
+                    <CloudUpload className="h-2.5 w-2.5" />
+                    Save to Cloud
                   </>
                 )}
               </button>
+            )}
 
+            {/* Cloud Vault item NOT yet in local storage -> Save Offline */}
+            {item.r2Key && !item.isOfflineReady && onSaveR2Offline && (
               <button
                 type="button"
-                onClick={() => onToggleExpand(itemId)}
+                disabled={!isOnline || Boolean(r2Transfer)}
+                onClick={() => onSaveR2Offline(item)}
+                title="Download from Cloud Vault to device (0 R2 requests on future plays)"
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {r2Transfer?.itemId === itemId && r2Transfer.type === 'download' ? (
+                  <>
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    {r2Transfer.pct != null ? `${r2Transfer.pct}%` : '...'}
+                  </>
+                ) : (
+                  <>
+                    <CloudDownload className="h-2.5 w-2.5" />
+                    Save Offline
+                  </>
+                )}
+              </button>
+            )}
+
+            {item.r2Key && canManageCloudItem && onDeleteFromR2 && (
+              <button
+                type="button"
+                disabled={!isOnline || Boolean(r2Transfer)}
+                onClick={() => onDeleteFromR2(item)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400 disabled:opacity-40"
+                title="Delete video from Cloudflare R2 Cloud Vault"
+              >
+                <CloudOff className="h-2.5 w-2.5" />
+              </button>
+            )}
+
+            {item.isOfflineReady && onTogglePinOffline && (
+              <button
+                type="button"
+                onClick={() => onTogglePinOffline(item)}
                 className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
-                  isExpanded
-                    ? 'bg-amber-500/20 text-amber-300'
-                    : 'bg-obsidian-800/90 text-zinc-300 hover:bg-obsidian-700 hover:text-white'
+                  item.pinnedOffline
+                    ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                    : 'text-zinc-400 hover:bg-obsidian-800 hover:text-zinc-200'
                 }`}
-                title="Download & import local offline copy"
+                title={
+                  item.pinnedOffline
+                    ? 'Pinned offline (protected from auto-cleanup — click to unpin)'
+                    : 'Pin offline so auto-cleanup keeps this episode on device'
+                }
+              >
+                <Pin className="h-2.5 w-2.5" />
+                {item.pinnedOffline ? 'Pinned' : 'Pin'}
+              </button>
+            )}
+
+            {item.isOfflineReady && onExportLocalFile && (
+              <button
+                type="button"
+                onClick={() => onExportLocalFile(item)}
+                className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
+                title="Save a copy directly to your device Downloads / Recent Files folder"
               >
                 <Download className="h-2.5 w-2.5" />
-                Local
+                Save to Files
               </button>
+            )}
 
-              {sidecarConfigured && item.sourceType === 'youtube' && (
+            {item.isOfflineReady && onDeleteLocalFile && (
+              <button
+                type="button"
+                onClick={() => onDeleteLocalFile(item)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400"
+                title="Delete local offline copy to free device storage"
+              >
+                <FolderX className="h-2.5 w-2.5" />
+                Free Local
+              </button>
+            )}
+          </div>
+
+          {/* One-Thumb Move Up / Down & Remove Controls */}
+          <div className="flex items-center gap-0.5">
+            {tab === 'queue' && onMoveQueueItem && (
+              <>
                 <button
                   type="button"
-                  disabled={isExtracting}
-                  onClick={() => onFetchViaSidecar?.(item, 'mp4', videoQuality)}
-                  className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-60"
-                  title={`Extract via Home Sidecar (${videoQuality === 'max' ? 'Max HD' : videoQuality}) directly to IndexedDB`}
+                  disabled={idx === 0}
+                  onClick={() => onMoveQueueItem(idx, idx - 1)}
+                  className="rounded p-1 text-zinc-500 transition hover:bg-obsidian-800 hover:text-white disabled:opacity-25"
+                  title="Move up"
                 >
-                  {isExtracting ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Server className="h-2.5 w-2.5" />
-                  )}
-                  {isExtracting ? 'Fetching...' : 'Sidecar'}
+                  <ChevronUp className="h-3 w-3" />
                 </button>
-              )}
-            </>
-          )}
-
-          {/* Local item NOT yet in Cloud Vault -> Save to Cloud Vault */}
-          {item.isOfflineReady && !item.r2Key && onUploadToR2 && (
-            <button
-              type="button"
-              disabled={!isOnline || !r2Configured || Boolean(r2Transfer)}
-              onClick={() => onUploadToR2(item)}
-              title={
-                r2Configured
-                  ? 'Upload to Cloudflare R2 Cloud Vault for cross-device streaming & sharing'
-                  : 'Configure Cloudflare R2 credentials on server to enable Cloud Vault'
-              }
-              className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {r2Transfer?.itemId === itemId && r2Transfer.type === 'upload' ? (
-                <>
-                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  {r2Transfer.pct ?? 0}%
-                </>
-              ) : (
-                <>
-                  <CloudUpload className="h-2.5 w-2.5" />
-                  Save to Cloud
-                </>
-              )}
-            </button>
-          )}
-
-          {/* Cloud Vault item NOT yet in local IndexedDB -> Save Offline */}
-          {item.r2Key && !item.isOfflineReady && onSaveR2Offline && (
-            <button
-              type="button"
-              disabled={!isOnline || Boolean(r2Transfer)}
-              onClick={() => onSaveR2Offline(item)}
-              title="Download from Cloud Vault into local IndexedDB (0 R2 requests on future plays)"
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {r2Transfer?.itemId === itemId && r2Transfer.type === 'download' ? (
-                <>
-                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  {r2Transfer.pct != null ? `${r2Transfer.pct}%` : '...'}
-                </>
-              ) : (
-                <>
-                  <CloudDownload className="h-2.5 w-2.5" />
-                  Save Offline
-                </>
-              )}
-            </button>
-          )}
-
-          {item.r2Key && canManageCloudItem && onDeleteFromR2 && (
-            <button
-              type="button"
-              disabled={!isOnline || Boolean(r2Transfer)}
-              onClick={() => onDeleteFromR2(item)}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400 disabled:opacity-40"
-              title="Delete video from Cloudflare R2 Cloud Vault"
-            >
-              <CloudOff className="h-2.5 w-2.5" />
-            </button>
-          )}
-
-          {item.isOfflineReady && onTogglePinOffline && (
-            <button
-              type="button"
-              onClick={() => onTogglePinOffline(item)}
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
-                item.pinnedOffline
-                  ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                  : 'text-zinc-400 hover:bg-obsidian-800 hover:text-zinc-200'
-              }`}
-              title={
-                item.pinnedOffline
-                  ? 'Pinned offline (protected from auto-cleanup — click to unpin)'
-                  : 'Pin offline so auto-cleanup keeps this episode on device'
-              }
-            >
-              <Pin className="h-2.5 w-2.5" />
-              {item.pinnedOffline ? 'Pinned' : 'Pin'}
-            </button>
-          )}
-
-          {item.isOfflineReady && onExportLocalFile && (
-            <button
-              type="button"
-              onClick={() => onExportLocalFile(item)}
-              className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
-              title="Save a copy directly to your device Downloads / Recent Files folder"
-            >
-              <Download className="h-2.5 w-2.5" />
-              Save to Files
-            </button>
-          )}
-
-          {item.isOfflineReady && onDeleteLocalFile && (
-            <button
-              type="button"
-              onClick={() => onDeleteLocalFile(item)}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-red-500/15 hover:text-red-400"
-              title="Delete local blob from IndexedDB to free device storage"
-            >
-              <FolderX className="h-2.5 w-2.5" />
-              Free Local
-            </button>
-          )}
-        </div>
-
-        {/* One-Thumb Move Up / Down & Remove Controls (never overlaps title!) */}
-        <div className="flex items-center gap-0.5">
-          {tab === 'queue' && onMoveQueueItem && (
-            <>
+                <button
+                  type="button"
+                  disabled={idx >= totalCount - 1}
+                  onClick={() => onMoveQueueItem(idx, idx + 1)}
+                  className="rounded p-1 text-zinc-500 transition hover:bg-obsidian-800 hover:text-white disabled:opacity-25"
+                  title="Move down"
+                >
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+              </>
+            )}
+            {onRemove && (
               <button
                 type="button"
-                disabled={idx === 0}
-                onClick={() => onMoveQueueItem(idx, idx - 1)}
-                className="rounded p-1 text-zinc-500 transition hover:bg-obsidian-800 hover:text-white disabled:opacity-25"
-                title="Move up"
+                onClick={() => onRemove(itemId)}
+                className="rounded p-1 text-zinc-500 transition hover:bg-red-500/20 hover:text-red-400"
+                title={tab === 'queue' ? 'Remove from playlist' : 'Delete from history'}
               >
-                <ChevronUp className="h-3 w-3" />
+                <Trash2 className="h-3 w-3" />
               </button>
-              <button
-                type="button"
-                disabled={idx >= totalCount - 1}
-                onClick={() => onMoveQueueItem(idx, idx + 1)}
-                className="rounded p-1 text-zinc-500 transition hover:bg-obsidian-800 hover:text-white disabled:opacity-25"
-                title="Move down"
-              >
-                <ChevronDown className="h-3 w-3" />
-              </button>
-            </>
-          )}
-          {onRemove && (
-            <button
-              type="button"
-              onClick={() => onRemove(itemId)}
-              className="rounded p-1 text-zinc-500 transition hover:bg-red-500/20 hover:text-red-400"
-              title={tab === 'queue' ? 'Remove from playlist' : 'Delete from history'}
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Expanded Local Copy Drawer */}
-      {isExpanded && !item.isOfflineReady && externalUrl && (
+      {isExpanded && !bulkMode && !item.isOfflineReady && externalUrl && (
         <div
           onClick={(e) => e.stopPropagation()}
           className="mt-2 space-y-2 rounded-lg border border-zinc-800 bg-obsidian-950 p-2.5 text-[11px]"
@@ -568,10 +688,10 @@ function SortableQueueCard({
               <Upload className="h-3 w-3" />
               Import Downloaded File
             </button>
-            {sidecarConfigured && item.sourceType === 'youtube' && (
+            {sidecarConfigured && item.sourceType === 'youtube' && !isQueuedWaiting && (
               <button
                 type="button"
-                disabled={isExtracting}
+                disabled={isActivelyDownloading}
                 onClick={() => onFetchViaSidecar?.(item, 'mp3')}
                 className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/20"
               >
@@ -600,10 +720,11 @@ export default function QueuePanel({
   r2Configured = false,
   r2Transfer = null,
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
-  extractingItemId = null,
   localImportProgress = null,
+  sidecarQueue = [],
   batchDownload = null,
   batchErrors = {},
+  bulkProgress = null,
   syncingPlaylistIds = {},
   folderStatus = null,
   onReconnectDeviceFolder,
@@ -626,13 +747,20 @@ export default function QueuePanel({
   onMoveQueueItem,
   onReplaceWithLocalFile,
   onFetchViaSidecar,
+  onCancelQueuedDownload,
   onStartPlaylistDownload,
   onTogglePausePlaylistDownload,
   onCancelPlaylistDownload,
+  onBulkDownloadSelected,
+  onBulkSaveToFolder,
+  onBulkSaveToCloud,
   onNotify,
 }) {
   const [tab, setTab] = useState('queue');
   const [viewMode, setViewMode] = useState(() => loadSavedViewMode()); // 'details' | 'thumbnails'
+  const [filterMode, setFilterMode] = useState('all'); // 'all' | 'downloaded'
+  const [bulkMode, setBulkMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [expandedCopyId, setExpandedCopyId] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
   const [batchFormat, setBatchFormat] = useState('mp4');
@@ -653,6 +781,11 @@ export default function QueuePanel({
     }
   }, [viewMode]);
 
+  // Clear bulk selection when switching playlists
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [activePlaylistId]);
+
   useEffect(() => {
     if (!sortMenuOpen) return;
     const onPointerDown = (e) => {
@@ -671,22 +804,97 @@ export default function QueuePanel({
     };
   }, [sortMenuOpen]);
 
+  const sidecarQueueById = useMemo(() => {
+    const map = new Map();
+    for (const entry of sidecarQueue || []) {
+      if (entry?.itemId) map.set(entry.itemId, entry);
+    }
+    return map;
+  }, [sidecarQueue]);
+
   const activePlaylist =
     playlists.find((p) => p.id === activePlaylistId) || playlists[0] || null;
   const activeSortBy = activePlaylist?.sortBy || 'custom';
   const isSyncingActive = Boolean(activePlaylist && syncingPlaylistIds?.[activePlaylist.id]);
   const hasYouTubeSource = Boolean(activePlaylist?.sourcePlaylistUrl);
 
-  const pendingYouTubeCount = queue.filter(
-    (item) =>
-      item.sourceType === 'youtube' &&
-      !item.isOfflineReady &&
-      !String(item.id).startsWith('playlist:')
-  ).length;
-
-  const isBatchActiveForThisPlaylist = Boolean(
-    batchDownload && batchDownload.playlistId === activePlaylist?.id
+  const downloadedCount = useMemo(
+    () => queue.filter((item) => item?.isOfflineReady).length,
+    [queue]
   );
+
+  const visibleQueue = useMemo(
+    () =>
+      filterMode === 'downloaded' ? queue.filter((item) => item?.isOfflineReady) : queue,
+    [queue, filterMode]
+  );
+
+  const pendingYouTubeCount = useMemo(
+    () =>
+      queue.filter(
+        (item) =>
+          item.sourceType === 'youtube' &&
+          !item.isOfflineReady &&
+          !String(item.id).startsWith('playlist:') &&
+          !sidecarQueueById.has(item.id)
+      ).length,
+    [queue, sidecarQueueById]
+  );
+
+  // Selected items and eligible bulk action counts
+  const selectedItems = useMemo(
+    () => visibleQueue.filter((item) => selectedIds.has(item.id || item.videoId)),
+    [visibleQueue, selectedIds]
+  );
+
+  const bulkDownloadEligible = useMemo(
+    () =>
+      selectedItems.filter(
+        (item) =>
+          item.sourceType === 'youtube' &&
+          !item.isOfflineReady &&
+          !String(item.id).startsWith('playlist:')
+      ),
+    [selectedItems]
+  );
+
+  const bulkSaveFolderEligible = useMemo(
+    () =>
+      selectedItems.filter(
+        (item) =>
+          item.isOfflineReady && !String(item.localBlobId || '').startsWith('folder:')
+      ),
+    [selectedItems]
+  );
+
+  const bulkSaveCloudEligible = useMemo(
+    () => selectedItems.filter((item) => item.isOfflineReady && !item.r2Key),
+    [selectedItems]
+  );
+
+  const toggleSelectItem = (itemId) => {
+    if (!itemId) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  };
+
+  const handleSelectAllVisible = () => {
+    setSelectedIds(new Set(visibleQueue.map((i) => i.id || i.videoId)));
+  };
+
+  const handleClearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  const canReorder =
+    tab === 'queue' &&
+    filterMode === 'all' &&
+    !bulkMode &&
+    activePlaylist?.isOwner !== false;
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -698,6 +906,7 @@ export default function QueuePanel({
   );
 
   const handleDragEnd = (event) => {
+    if (!canReorder) return;
     const { active, over } = event;
     if (!over || active.id === over.id || !onMoveQueueItem) return;
     const oldIndex = queue.findIndex((i) => (i.id || i.videoId) === active.id);
@@ -770,8 +979,8 @@ export default function QueuePanel({
     setPlaylistNameDraft('');
   };
 
-  const items = tab === 'queue' ? queue : history;
-  const sortableIds = queue.map((i) => i.id || i.videoId);
+  const items = tab === 'queue' ? visibleQueue : history;
+  const sortableIds = visibleQueue.map((i) => i.id || i.videoId);
 
   return (
     <aside className="flex max-h-[65vh] flex-col overflow-hidden rounded-2xl border border-zinc-800/80 bg-obsidian-900/90 p-3.5 lg:h-full lg:max-h-none lg:min-h-0">
@@ -819,7 +1028,11 @@ export default function QueuePanel({
           </button>
           <button
             type="button"
-            onClick={() => setTab('history')}
+            onClick={() => {
+              setTab('history');
+              setBulkMode(false);
+              setSelectedIds(new Set());
+            }}
             className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition ${
               tab === 'history'
                 ? 'bg-obsidian-800 text-amber-400 shadow-sm'
@@ -1000,7 +1213,7 @@ export default function QueuePanel({
         </div>
       </div>
 
-      {/* Named Playlist Switcher Bar & Offline Download Trigger (pinned non-scrolling header) */}
+      {/* Named Playlist Switcher Bar, Filter (All | Downloaded), Select Mode & Download Queue */}
       {tab === 'queue' && (
         <div className="mb-2.5 shrink-0 space-y-2">
           <div className="flex items-center gap-1.5">
@@ -1097,6 +1310,201 @@ export default function QueuePanel({
             )}
           </div>
 
+          {/* Filter Pill (All | Downloaded) + Selective Bulk Mode Toggle */}
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center rounded-xl border border-zinc-800 bg-obsidian-950 p-0.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`rounded-lg px-2.5 py-1 transition ${
+                  filterMode === 'all'
+                    ? 'bg-obsidian-800 text-white shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                All ({queue.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('downloaded')}
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1 transition ${
+                  filterMode === 'downloaded'
+                    ? 'bg-emerald-500/20 text-emerald-300 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <HardDrive className="h-3 w-3" />
+                Downloaded ({downloadedCount})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={visibleQueue.length === 0 && !bulkMode}
+              onClick={() => {
+                setBulkMode((prev) => {
+                  const next = !prev;
+                  if (!next) setSelectedIds(new Set());
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
+                bulkMode
+                  ? 'border-amber-500/60 bg-amber-500 text-black'
+                  : 'border-zinc-800 bg-obsidian-950 text-zinc-300 hover:border-zinc-700 hover:text-white'
+              }`}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              {bulkMode ? 'Done' : 'Select'}
+            </button>
+          </div>
+
+          {/* Bulk Select Helper Row & Action Bar */}
+          {bulkMode && (
+            <div className="space-y-2 rounded-xl border border-amber-500/35 bg-obsidian-950/95 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-amber-300">
+                  {selectedItems.length} selected
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllVisible}
+                    className="rounded-md border border-zinc-700 bg-obsidian-800 px-2 py-0.5 text-[10px] font-semibold text-zinc-200 hover:border-amber-500/40 hover:text-white"
+                  >
+                    Select All Visible ({visibleQueue.length})
+                  </button>
+                  {selectedItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearSelection}
+                      className="rounded-md border border-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-400 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Format & Quality Selector for Bulk Downloads */}
+              {bulkDownloadEligible.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/80 pt-1.5">
+                  <div className="flex rounded-lg bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setBatchFormat('mp4')}
+                      className={`rounded-md px-2 py-0.5 transition ${
+                        batchFormat === 'mp4'
+                          ? 'bg-emerald-500 text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      MP4
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchFormat('mp3')}
+                      className={`rounded-md px-2 py-0.5 transition ${
+                        batchFormat === 'mp3'
+                          ? 'bg-emerald-500 text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      MP3
+                    </button>
+                  </div>
+
+                  {batchFormat === 'mp4' && (
+                    <div className="flex rounded-lg bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                      {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onChangeVideoQuality?.(opt.id)}
+                          className={`rounded-md px-1.5 py-0.5 transition ${
+                            videoQuality === opt.id
+                              ? 'bg-amber-500 text-black'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Live Bulk Folder / Cloud Transfer Progress */}
+              {bulkProgress && (
+                <div className="space-y-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-[10px] font-semibold text-sky-300">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      <span className="truncate">{bulkProgress.label}</span>
+                    </span>
+                    <span className="shrink-0 font-mono">
+                      {bulkProgress.current}/{bulkProgress.total}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Bulk Action Buttons (rendered whenever 1+ items are checked) */}
+              {selectedItems.length > 0 && (
+                <div className="grid grid-cols-1 gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={bulkDownloadEligible.length === 0}
+                    onClick={() => {
+                      onBulkDownloadSelected?.(bulkDownloadEligible, batchFormat, videoQuality);
+                      setBulkMode(false);
+                      setSelectedIds(new Set());
+                    }}
+                    className="flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Server className="h-3.5 w-3.5" />
+                    Download Selected ({bulkDownloadEligible.length})
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={bulkSaveFolderEligible.length === 0 || Boolean(bulkProgress)}
+                      onClick={async () => {
+                        await onBulkSaveToFolder?.(bulkSaveFolderEligible);
+                        setSelectedIds(new Set());
+                      }}
+                      title="Write checked IndexedDB videos (+ captions & dubs) directly into your linked Device Folder as {videoId}.mp4"
+                      className="flex items-center justify-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2 py-1.5 text-[11px] font-bold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        Save to Folder ({bulkSaveFolderEligible.length})
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={bulkSaveCloudEligible.length === 0 || Boolean(bulkProgress)}
+                      onClick={async () => {
+                        await onBulkSaveToCloud?.(bulkSaveCloudEligible);
+                        setSelectedIds(new Set());
+                      }}
+                      title="Upload checked offline videos to Cloudflare R2 Cloud Vault and sync MongoDB"
+                      className="flex items-center justify-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/15 px-2 py-1.5 text-[11px] font-bold text-sky-300 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        Save to Cloud ({bulkSaveCloudEligible.length})
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {activePlaylist?.isOwner === false && (
             <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1 text-[10px] font-semibold text-sky-300">
               <Users className="h-3 w-3" />
@@ -1147,6 +1555,7 @@ export default function QueuePanel({
             </div>
           )}
 
+          {/* Unified Sticky Sidecar Queue Progress Bar */}
           {batchDownload && (
             <div className="space-y-1.5 rounded-xl border border-emerald-500/40 bg-obsidian-950/95 p-2.5 shadow-lg">
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -1171,7 +1580,11 @@ export default function QueuePanel({
                   <button
                     type="button"
                     onClick={onTogglePausePlaylistDownload}
-                    title={batchDownload.status === 'paused' ? 'Resume download' : 'Pause after current'}
+                    title={
+                      batchDownload.status === 'paused'
+                        ? 'Resume queue'
+                        : 'Pause queue after current step'
+                    }
                     className="rounded-md border border-zinc-700 bg-obsidian-800 p-1 text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
                   >
                     {batchDownload.status === 'paused' ? (
@@ -1183,7 +1596,7 @@ export default function QueuePanel({
                   <button
                     type="button"
                     onClick={onCancelPlaylistDownload}
-                    title="Cancel remaining downloads (completed files stay saved)"
+                    title="Cancel all remaining downloads (completed files stay saved)"
                     className="rounded-md border border-red-500/30 bg-red-500/10 p-1 text-red-400 hover:bg-red-500/20"
                   >
                     <Square className="h-3 w-3 fill-current" />
@@ -1197,10 +1610,11 @@ export default function QueuePanel({
                     ? 'Up next: '
                     : batchDownload.status === 'backoff'
                     ? 'Auto-retrying: '
-                    : batchDownload.phase === 'extracting'
-                    ? 'Extracting: '
                     : 'Current: '}
                   {batchDownload.activeItemTitle}
+                  {batchDownload.queuedCount > 0
+                    ? ` (+${batchDownload.queuedCount} queued)`
+                    : ''}
                 </p>
               )}
 
@@ -1223,7 +1637,7 @@ export default function QueuePanel({
             </div>
           )}
 
-          {!isBatchActiveForThisPlaylist && pendingYouTubeCount > 0 && (
+          {!bulkMode && !batchDownload && pendingYouTubeCount > 0 && filterMode === 'all' && (
             <div className="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex rounded-lg bg-obsidian-950 p-0.5 text-[10px] font-bold">
@@ -1276,12 +1690,11 @@ export default function QueuePanel({
 
               <button
                 type="button"
-                disabled={Boolean(batchDownload)}
                 onClick={() =>
                   activePlaylist &&
                   onStartPlaylistDownload?.(activePlaylist, batchFormat, videoQuality)
                 }
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 transition hover:bg-emerald-500/25"
               >
                 <Download className="h-3.5 w-3.5" />
                 Download Playlist Offline ({pendingYouTubeCount})
@@ -1291,17 +1704,21 @@ export default function QueuePanel({
         </div>
       )}
 
-      {/* Independently Scrollable Lecture List (keeps active video player locked in viewport!) */}
+      {/* Independently Scrollable Lecture List */}
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
         {items.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 py-10 text-center">
             <p className="text-xs font-medium text-zinc-400">
               {tab === 'queue'
-                ? `"${activePlaylist?.name || 'Study Queue'}" is empty`
+                ? filterMode === 'downloaded'
+                  ? `No downloaded lectures in "${activePlaylist?.name || 'Study Queue'}" yet`
+                  : `"${activePlaylist?.name || 'Study Queue'}" is empty`
                 : 'No watch history yet'}
             </p>
             <p className="mt-1 px-4 text-[11px] text-zinc-600">
-              Paste a YouTube, playlist, Vimeo, direct URL, or import local MP4/MP3 files above
+              {tab === 'queue' && filterMode === 'downloaded'
+                ? 'Switch filter back to "All" and click Sidecar on any lecture to save it offline'
+                : 'Paste a YouTube, playlist, Vimeo, direct URL, or import local MP4/MP3 files above'}
             </p>
           </div>
         ) : tab === 'queue' ? (
@@ -1311,16 +1728,19 @@ export default function QueuePanel({
             onDragEnd={handleDragEnd}
           >
             <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
-              {queue.map((item, idx) => {
+              {visibleQueue.map((item, idx) => {
                 const itemId = item.id || item.videoId;
                 return (
                   <SortableQueueCard
                     key={itemId}
                     item={item}
                     idx={idx}
-                    totalCount={queue.length}
+                    totalCount={visibleQueue.length}
                     viewMode={viewMode}
-                    isSortable={activePlaylist?.isOwner !== false}
+                    isSortable={canReorder}
+                    bulkMode={bulkMode}
+                    isSelected={selectedIds.has(itemId)}
+                    onToggleSelect={toggleSelectItem}
                     isActive={itemId === activeItemId}
                     isOnline={isOnline}
                     sidecarConfigured={sidecarConfigured}
@@ -1331,12 +1751,10 @@ export default function QueuePanel({
                     }
                     isExpanded={expandedCopyId === itemId}
                     isCopied={copiedId === itemId}
-                    isExtracting={
-                      extractingItemId === itemId || batchDownload?.activeItemId === itemId
-                    }
+                    queueEntry={sidecarQueueById.get(itemId) || null}
                     downloadError={batchErrors[itemId] || item.downloadError}
                     onSelectVideo={onSelectVideo}
-                    onMoveQueueItem={activePlaylist?.isOwner !== false ? onMoveQueueItem : null}
+                    onMoveQueueItem={canReorder ? onMoveQueueItem : null}
                     onRemove={activePlaylist?.isOwner !== false ? onRemoveFromQueue : null}
                     onDeleteLocalFile={onDeleteLocalFile}
                     onExportLocalFile={onExportLocalFile}
@@ -1351,6 +1769,7 @@ export default function QueuePanel({
                     onOpenExternalConverter={handleOpenExternalConverter}
                     onTriggerReplaceFile={triggerReplaceFile}
                     onFetchViaSidecar={onFetchViaSidecar}
+                    onCancelQueuedDownload={onCancelQueuedDownload}
                     videoQuality={videoQuality}
                     tab="queue"
                   />
@@ -1369,6 +1788,7 @@ export default function QueuePanel({
                 totalCount={history.length}
                 viewMode={viewMode}
                 isSortable={false}
+                bulkMode={false}
                 isActive={itemId === activeItemId}
                 isOnline={isOnline}
                 sidecarConfigured={sidecarConfigured}
@@ -1377,7 +1797,7 @@ export default function QueuePanel({
                 canManageCloudItem={true}
                 isExpanded={expandedCopyId === itemId}
                 isCopied={copiedId === itemId}
-                isExtracting={extractingItemId === itemId}
+                queueEntry={sidecarQueueById.get(itemId) || null}
                 downloadError={batchErrors[itemId] || item.downloadError}
                 onSelectVideo={onSelectVideo}
                 onMoveQueueItem={null}
@@ -1395,6 +1815,7 @@ export default function QueuePanel({
                 onOpenExternalConverter={handleOpenExternalConverter}
                 onTriggerReplaceFile={triggerReplaceFile}
                 onFetchViaSidecar={onFetchViaSidecar}
+                onCancelQueuedDownload={onCancelQueuedDownload}
                 videoQuality={videoQuality}
                 tab="history"
               />

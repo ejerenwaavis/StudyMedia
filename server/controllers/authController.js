@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-const { getDBStatus } = require('../config/db');
+const { ensureDBConnected, getDBStatus } = require('../config/db');
 
 function safeStringEqual(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
@@ -39,6 +39,7 @@ function formatUser(user) {
 }
 
 exports.register = async (req, res) => {
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.status(503).json({ error: 'Database unavailable. Check MongoDB Atlas connection.' });
   }
@@ -99,6 +100,7 @@ exports.register = async (req, res) => {
 };
 
 exports.login = async (req, res) => {
+  await ensureDBConnected();
   if (!getDBStatus()) {
     return res.status(503).json({ error: 'Database unavailable. Check MongoDB Atlas connection.' });
   }
@@ -134,6 +136,7 @@ exports.login = async (req, res) => {
 };
 
 exports.getMe = async (req, res) => {
+  await ensureDBConnected();
   if (!getDBStatus()) {
     // Allow returning verified JWT claims cleanly if DB is temporarily unreachable
     return res.json({ user: req.user, dbConnected: false });

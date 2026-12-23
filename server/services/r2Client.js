@@ -3,13 +3,26 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 let cachedClient = null;
 
-function isR2Configured() {
-  return Boolean(
-    process.env.R2_ACCOUNT_ID &&
-      process.env.R2_ACCESS_KEY_ID &&
-      process.env.R2_SECRET_ACCESS_KEY &&
-      process.env.R2_BUCKET_NAME
+const REQUIRED_R2_ENV_KEYS = [
+  'R2_ACCOUNT_ID',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+  'R2_BUCKET_NAME',
+];
+
+function getR2ConfigDiagnostics() {
+  const missingEnvVars = REQUIRED_R2_ENV_KEYS.filter(
+    (k) => !process.env[k] || !String(process.env[k]).trim()
   );
+  return {
+    configured: missingEnvVars.length === 0,
+    missingEnvVars,
+    bucketName: missingEnvVars.length === 0 ? String(process.env.R2_BUCKET_NAME).trim() : null,
+  };
+}
+
+function isR2Configured() {
+  return getR2ConfigDiagnostics().configured;
 }
 
 function getR2Client() {
@@ -72,6 +85,7 @@ async function deleteR2Object({ key }) {
 
 module.exports = {
   isR2Configured,
+  getR2ConfigDiagnostics,
   createPresignedUploadUrl,
   createPresignedStreamUrl,
   deleteR2Object,
