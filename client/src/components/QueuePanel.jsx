@@ -2513,6 +2513,7 @@ export default function QueuePanel({
                     onCancelQueuedDownload={onCancelQueuedDownload}
                     videoQuality={videoQuality}
                     tab="queue"
+                    reorderMode={reorderMode}
                   />
                 );
               })}
