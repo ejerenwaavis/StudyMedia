@@ -15,6 +15,7 @@ import {
 } from '../storage/mediaDB.js';
 import {
   getActiveFolderHandle,
+  getPlaylistSubfolderHandle,
   readMediaFromFolder,
   saveStreamToFolder,
 } from '../storage/folderStorage.js';
@@ -58,22 +59,33 @@ function loadSavedQueueFromStorage() {
     const restored = [];
     const seen = new Set();
     for (const item of parsed) {
-      if (!item || !item.itemId || !item.url || item.status === 'done') continue;
-      if (seen.has(item.itemId)) continue;
-      seen.add(item.itemId);
+      const resolvedId = item?.itemId || item?.videoId;
+      if (!item || !resolvedId || item.status === 'done') continue;
+      if (seen.has(resolvedId)) continue;
+      seen.add(resolvedId);
 
-      // Reset any interrupted 'downloading' / 'queued' / 'cooldown' / 'backoff' item to 'paused' on reload
+      const resolvedUrl =
+        item.url || (/^[a-zA-Z0-9_-]{11}$/.test(String(resolvedId))
+          ? `https://www.youtube.com/watch?v=${resolvedId}`
+          : '');
+      if (!resolvedUrl) continue;
+
+      // Reset any interrupted 'downloading' / 'queued' / 'cooldown' / 'backoff' / 'staged' / 'saving' item to 'paused' on reload
       const normalizedStatus = item.status === 'error' ? 'error' : 'paused';
       restored.push({
-        itemId: String(item.itemId),
+        itemId: String(resolvedId),
+        videoId: String(resolvedId),
         playlistId: String(item.playlistId || 'default'),
-        url: String(item.url),
-        title: String(item.title || `Lecture (${item.itemId})`),
+        playlistName: item.playlistName ? String(item.playlistName) : null,
+        url: String(resolvedUrl),
+        title: String(item.title || `Lecture (${resolvedId})`),
         thumbnail: item.thumbnail || null,
         duration: Number(item.duration) || 0,
         localBlobId: item.localBlobId || null,
         format: item.format === 'mp3' ? 'mp3' : 'mp4',
         quality: item.quality || 'max',
+        addedAt: Number(item.addedAt) || Date.now(),
+        order: Number.isFinite(Number(item.order)) ? Number(item.order) : restored.length,
         autoPlayOnComplete: false,
         status: normalizedStatus,
         retryable: true,
@@ -141,41 +153,173 @@ export class UnifiedSidecarQueue {
     this._emit();
   }
 
-  _persistQueue() {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      const unfinished = this.queue.filter((e) => e && isUnfinishedStatus(e.status));
-      if (unfinished.length === 0) {
-        localStorage.removeItem(DOWNLOAD_QUEUE_STORAGE_KEY);
-        return;
+  /**
+   * Sanitized serializable queue array for MongoDB PUT /api/queue (strips progress, abort controllers,
+   * FileSystemFileHandle references, and resets active 'downloading'/'staged'/'saving' states to 'queued').
+   */
+  getSerializableQueueForSync() {
+    const unfinished = this.queue.filter((e) => e && isUnfinishedStatus(e.status));
+    return unfinished.map((e, idx) => ({
+      videoId: e.itemId,
+      url: e.url || '',
+      title: e.title || `Lecture (${e.itemId})`,
+      thumbnail: e.thumbnail || null,
+      duration: Number(e.duration) || 0,
+      playlistId: e.playlistId || 'default',
+      format: e.format === 'mp3' ? 'mp3' : 'mp4',
+      quality: e.quality || 'max',
+      status: e.status === 'error' ? 'error' : e.status === 'paused' ? 'paused' : 'queued',
+      error: e.status === 'error' && e.error ? String(e.error).slice(0, 240) : null,
+      addedAt: Number(e.addedAt) || Date.now(),
+      order: idx,
+    }));
+  }
+
+  _persistQueue({ skipRemoteSync = false } = {}) {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const unfinished = this.queue.filter((e) => e && isUnfinishedStatus(e.status));
+        if (unfinished.length === 0) {
+          localStorage.removeItem(DOWNLOAD_QUEUE_STORAGE_KEY);
+        } else {
+          const serializable = unfinished.map((e, idx) => ({
+            itemId: e.itemId,
+            videoId: e.itemId,
+            playlistId: e.playlistId || 'default',
+            playlistName: e.playlistName || null,
+            url: e.url,
+            title: e.title,
+            thumbnail: e.thumbnail || null,
+            duration: e.duration || 0,
+            localBlobId: e.localBlobId || null,
+            format: e.format === 'mp3' ? 'mp3' : 'mp4',
+            quality: e.quality || 'max',
+            addedAt: Number(e.addedAt) || Date.now(),
+            order: idx,
+            status:
+              e.status === 'downloading' ||
+              e.status === 'cooldown' ||
+              e.status === 'backoff' ||
+              e.status === 'staged' ||
+              e.status === 'saving'
+                ? 'paused'
+                : e.status,
+            error: e.error || null,
+            jobId: e.jobId || null,
+            stagedInfo: e.stagedInfo || null,
+            retryable: true,
+          }));
+          localStorage.setItem(DOWNLOAD_QUEUE_STORAGE_KEY, JSON.stringify(serializable));
+        }
+      } catch {
+        // Ignore storage quota issues
       }
-      const serializable = unfinished.map((e) => ({
-        itemId: e.itemId,
-        playlistId: e.playlistId || 'default',
-        url: e.url,
-        title: e.title,
-        thumbnail: e.thumbnail || null,
-        duration: e.duration || 0,
-        localBlobId: e.localBlobId || null,
-        format: e.format === 'mp3' ? 'mp3' : 'mp4',
-        quality: e.quality || 'max',
-        status:
-          e.status === 'downloading' ||
-          e.status === 'cooldown' ||
-          e.status === 'backoff' ||
-          e.status === 'staged' ||
-          e.status === 'saving'
-            ? 'paused'
-            : e.status,
-        error: e.error || null,
-        jobId: e.jobId || null,
-        stagedInfo: e.stagedInfo || null,
-        retryable: true,
-      }));
-      localStorage.setItem(DOWNLOAD_QUEUE_STORAGE_KEY, JSON.stringify(serializable));
-    } catch {
-      // Ignore storage quota issues
     }
+
+    if (!skipRemoteSync) {
+      this.callbacks.onQueuePersist?.(this.getSerializableQueueForSync());
+    }
+  }
+
+  /**
+   * Merge remote MongoDB GET /api/queue items with local localStorage queue (deduplicating by videoId,
+   * skipping items already offline on this device, and resetting stale 'downloading' statuses).
+   */
+  mergeRemoteQueue(remoteItems = [], { offlineItemIds = new Set() } = {}) {
+    const incoming = Array.isArray(remoteItems) ? remoteItems : [];
+    const localHadItems = this.getPendingCount() > 0;
+
+    // First prune any local unfinished entry that is already offline on this device
+    let changed = false;
+    if (offlineItemIds && offlineItemIds.size > 0) {
+      const beforeLen = this.queue.length;
+      this.queue = this.queue.filter(
+        (e) => !e || !isUnfinishedStatus(e.status) || !offlineItemIds.has(e.itemId)
+      );
+      if (this.queue.length !== beforeLen) changed = true;
+    }
+
+    const existingIds = new Set(
+      this.queue.filter((e) => e && isUnfinishedStatus(e.status)).map((e) => e.itemId)
+    );
+
+    const sortedRemote = [...incoming].sort(
+      (a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0)
+    );
+
+    let addedFromRemote = 0;
+    for (const r of sortedRemote) {
+      const vid = String(r?.videoId || r?.itemId || '').trim();
+      if (!vid || vid.startsWith('playlist:') || r?.status === 'done') continue;
+      if (existingIds.has(vid)) continue;
+      if (offlineItemIds && offlineItemIds.has(vid)) continue;
+
+      const resolvedUrl =
+        (typeof r.url === 'string' && r.url.trim()) ||
+        (/^[a-zA-Z0-9_-]{11}$/.test(vid) ? `https://www.youtube.com/watch?v=${vid}` : '');
+      if (!resolvedUrl) continue;
+
+      existingIds.add(vid);
+      // Reset stale 'downloading' status -> 'queued' if runner is active, or 'paused' (ready to resume) if idle
+      const cleanStatus =
+        r.status === 'error' ? 'error' : this.running ? 'queued' : 'paused';
+
+      this.queue.push({
+        itemId: vid,
+        videoId: vid,
+        playlistId: String(r.playlistId || 'default'),
+        playlistName: null,
+        url: resolvedUrl,
+        title: String(r.title || `Lecture (${vid})`),
+        thumbnail: r.thumbnail || null,
+        duration: Number(r.duration) || 0,
+        localBlobId: null,
+        format: r.format === 'mp3' ? 'mp3' : 'mp4',
+        quality: r.quality || 'max',
+        addedAt: Number(r.addedAt) || Date.now(),
+        order: this.queue.length,
+        autoPlayOnComplete: false,
+        status: cleanStatus,
+        retryable: true,
+        error: r.status === 'error' ? r.error || null : null,
+        jobId: null,
+        stagedInfo: null,
+        progress: {
+          phase:
+            cleanStatus === 'error'
+              ? r.error || 'Error — ready to retry'
+              : cleanStatus === 'queued'
+              ? 'Queued'
+              : 'Restored from Cloud — ready to resume',
+          pct: 0,
+          speed: null,
+          eta: null,
+          receivedBytes: 0,
+          totalBytes: 0,
+        },
+      });
+      addedFromRemote += 1;
+      changed = true;
+    }
+
+    if (!this.running && this.getPendingCount() > 0) {
+      this.paused = true;
+      this.awaitingReconnect = true;
+    } else if (!this.running && this.getPendingCount() === 0) {
+      this.paused = false;
+      this.awaitingReconnect = false;
+    }
+
+    if (changed) {
+      // Only push back to MongoDB if local had items that weren't in remote or items were pruned
+      this._persistQueue({ skipRemoteSync: !localHadItems && addedFromRemote === incoming.length });
+      this._emit();
+    } else if (localHadItems && incoming.length === 0) {
+      // Local device had unsynced queue items while MongoDB was empty -> push local queue up
+      this.callbacks.onQueuePersist?.(this.getSerializableQueueForSync());
+    }
+
+    return { addedFromRemote, totalPending: this.getPendingCount() };
   }
 
   getPendingCount() {
@@ -463,6 +607,7 @@ export class UnifiedSidecarQueue {
     itemsInput,
     {
       playlistId = 'default',
+      playlistName = null,
       format = 'mp4',
       quality = 'max',
       autoPlayOnComplete = false,
@@ -521,7 +666,9 @@ export class UnifiedSidecarQueue {
 
       const entry = {
         itemId,
+        videoId: itemId,
         playlistId: playlistId || item.playlistId || 'default',
+        playlistName: playlistName || item.playlistName || null,
         url,
         title: item.title || `Lecture (${itemId})`,
         thumbnail: item.thumbnail || null,
@@ -529,6 +676,8 @@ export class UnifiedSidecarQueue {
         localBlobId: item.localBlobId || null,
         format: cleanFormat,
         quality,
+        addedAt: Date.now(),
+        order: this.queue.length,
         autoPlayOnComplete: Boolean(autoPlayOnComplete && rawList.length === 1),
         status: 'queued',
         retryable: true,
@@ -772,12 +921,40 @@ export class UnifiedSidecarQueue {
   }
 
   /**
-   * Returns true (and marks the entry done) when the lecture already exists in the linked Device Folder or IndexedDB.
+   * Resolve the per-playlist subfolder handle inside the global Device Folder (or custom override),
+   * falling back to the root general folder for standalone/unassigned videos.
+   */
+  async _resolveTargetDirForEntry(entry, { create = true } = {}) {
+    const activeFolder = getActiveFolderHandle();
+    const resolvedPl = this.callbacks.resolvePlaylistObj?.(entry?.playlistId) || null;
+    const plObj = resolvedPl
+      ? { id: resolvedPl.id, name: resolvedPl.name }
+      : entry?.playlistId && entry?.playlistName
+      ? { id: entry.playlistId, name: entry.playlistName }
+      : null;
+
+    if (plObj) {
+      const subDir = await getPlaylistSubfolderHandle(activeFolder, plObj, { create });
+      if (subDir) return subDir;
+    }
+    return activeFolder || null;
+  }
+
+  /**
+   * Returns true (and marks the entry done) when the lecture already exists in the playlist subfolder,
+   * linked Device Folder root, or IndexedDB.
    */
   async _bindIfAlreadyOffline(entry) {
+    const targetDir = await this._resolveTargetDirForEntry(entry, { create: false });
     const activeFolder = getActiveFolderHandle();
-    if (activeFolder) {
-      const existingDisk = await readMediaFromFolder(entry.itemId, activeFolder).catch(() => null);
+    if (targetDir || activeFolder) {
+      const existingDisk =
+        (targetDir
+          ? await readMediaFromFolder(entry.itemId, targetDir).catch(() => null)
+          : null) ||
+        (activeFolder && activeFolder !== targetDir
+          ? await readMediaFromFolder(entry.itemId, activeFolder).catch(() => null)
+          : null);
       if (existingDisk?.blob) {
         entry.status = 'done';
         entry.error = null;
@@ -796,6 +973,7 @@ export class UnifiedSidecarQueue {
             sourceType: 'local',
             localBlobId: existingDisk.id,
             storageBackend: 'folder',
+            storageSource: 'folder',
             isOfflineReady: true,
             mimeType: existingDisk.mimeType,
             sizeBytes: existingDisk.sizeBytes,
@@ -1371,15 +1549,20 @@ export class UnifiedSidecarQueue {
         let mimeType;
         let info;
 
-        if (getActiveFolderHandle() && !forceIdb) {
-          // Zero-RAM atomic direct-to-disk streaming
+        const targetDir = !forceIdb
+          ? await this._resolveTargetDirForEntry(entry, { create: true })
+          : null;
+
+        if (targetDir && !forceIdb) {
+          // Zero-RAM atomic direct-to-disk streaming into playlist subfolder (or general folder fallback)
           const saved = await saveStreamToFolder(
             entry.itemId,
             ext,
             opened.res,
             expectedBytes,
             onProg,
-            { signal, subtitles, mimeType: opened.mimeType }
+            { signal, subtitles, mimeType: opened.mimeType },
+            targetDir
           );
           blobId = saved.localBlobId;
           storageBackend = 'folder';

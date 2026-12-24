@@ -11,6 +11,8 @@ router.get('/playlist', studyController.getYouTubePlaylist);
 // Authenticated, user-scoped endpoints
 router.get('/playlists', requireAuth, studyController.getPlaylists);
 router.put('/playlists/sync', requireAuth, studyController.syncPlaylists);
+router.get('/queue', requireAuth, studyController.getDownloadQueue);
+router.put('/queue', requireAuth, studyController.saveDownloadQueue);
 router.get('/state', requireAuth, studyController.getState);
 router.post('/items', requireAuth, studyController.upsertItem);
 router.post('/progress', requireAuth, studyController.saveProgress);

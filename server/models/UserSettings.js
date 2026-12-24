@@ -65,7 +65,7 @@ const userSettingsSchema = new mongoose.Schema(
     },
     fallbackConverterUrl: {
       type: String,
-      default: 'https://ytmp3.gl/',
+      default: 'https://ytmp3.cc/',
     },
     offlineStorageCapMB: {
       type: Number,

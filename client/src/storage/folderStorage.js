@@ -4,9 +4,18 @@ const FOLDER_DB_NAME = 'StudyMediaFolderDB';
 const FOLDER_DB_VERSION = 1;
 const HANDLE_STORE = 'handles';
 const PRIMARY_HANDLE_KEY = 'studyFolder';
+const PLAYLIST_OVERRIDE_PREFIX = 'playlistFolder:';
 
 let folderDbPromise = null;
 let activeFolderHandle = null;
+
+// Per-playlist custom directory overrides: playlistId -> { handle, folderName, permission }
+const playlistFolderOverrides = new Map();
+// Active resolved playlist directory handles: playlistId -> FileSystemDirectoryHandle
+const knownPlaylistSubfolders = new Map();
+// Bound media file registry (supports per-playlist subfolders + fuzzy-matched external filenames):
+// safeStem -> { dirHandle, fileHandle, fileName, ext, mimeType, sizeBytes, playlistId, isExternalFile }
+const boundItemLocations = new Map();
 
 function getFolderDB() {
   if (!folderDbPromise) {
@@ -92,12 +101,231 @@ export function toSafeFileStem(rawId) {
   );
 }
 
+/**
+ * Sanitize a playlist name into a safe cross-platform directory name:
+ * strips / \ : * ? " < > | and control chars, trims whitespace & trailing dots.
+ */
+export function sanitizePlaylistFolderName(rawName) {
+  const cleaned = String(rawName || '')
+    .replace(/[/\\:*?"<>|\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+    .slice(0, 80);
+  return cleaned || 'Study Queue';
+}
+
 export function getActiveFolderHandle() {
   return activeFolderHandle;
 }
 
 export function setActiveFolderHandle(handle) {
   activeFolderHandle = handle || null;
+}
+
+/**
+ * Register a bound on-disk file handle & subfolder for a playlist item (works for both
+ * deterministic `{videoId}.mp4` files and fuzzy-matched external downloads like `"Lecture 4.mp4"`).
+ */
+export function registerBoundItemLocation(videoId, info = {}) {
+  if (!videoId || !info?.dirHandle) return;
+  const stem = toSafeFileStem(videoId);
+  boundItemLocations.set(stem, {
+    dirHandle: info.dirHandle,
+    fileHandle: info.fileHandle || null,
+    fileName: info.fileName || null,
+    ext: info.ext || null,
+    mimeType: info.mimeType || null,
+    sizeBytes: info.sizeBytes || 0,
+    playlistId: info.playlistId || null,
+    isExternalFile: Boolean(info.isExternalFile),
+  });
+}
+
+export function getBoundItemLocation(videoId) {
+  if (!videoId) return null;
+  return boundItemLocations.get(toSafeFileStem(videoId)) || null;
+}
+
+export function unregisterBoundItemLocation(videoId) {
+  if (!videoId) return;
+  boundItemLocations.delete(toSafeFileStem(videoId));
+}
+
+async function hydratePlaylistFolderOverrides(db) {
+  playlistFolderOverrides.clear();
+  try {
+    const keys = await db.getAllKeys(HANDLE_STORE);
+    for (const key of keys) {
+      const strKey = String(key || '');
+      if (!strKey.startsWith(PLAYLIST_OVERRIDE_PREFIX)) continue;
+      const playlistId = strKey.slice(PLAYLIST_OVERRIDE_PREFIX.length);
+      if (!playlistId) continue;
+      const handle = await db.get(HANDLE_STORE, key).catch(() => null);
+      if (!handle) continue;
+      let permission = 'prompt';
+      if (typeof handle.queryPermission === 'function') {
+        permission = await handle.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt');
+      }
+      playlistFolderOverrides.set(playlistId, {
+        handle,
+        folderName: handle.name || 'Custom Folder',
+        permission,
+      });
+      if (permission === 'granted') {
+        knownPlaylistSubfolders.set(playlistId, handle);
+      }
+    }
+  } catch {
+    // ignore IndexedDB key enumeration errors
+  }
+}
+
+export function listPlaylistFolderOverrides() {
+  const out = {};
+  for (const [playlistId, rec] of playlistFolderOverrides.entries()) {
+    out[playlistId] = {
+      folderName: rec.folderName,
+      permission: rec.permission,
+    };
+  }
+  return out;
+}
+
+/**
+ * Compute human-readable folder display path for tooltips & External Download toasts
+ * (e.g., "Downloads / 2026" or custom override folder name).
+ */
+export function getPlaylistFolderDisplayInfo(playlist, rootFolderName = '') {
+  const playlistId = playlist?.id || '';
+  const override = playlistId ? playlistFolderOverrides.get(playlistId) : null;
+  if (override?.folderName) {
+    return {
+      folderName: override.folderName,
+      pathLabel: override.folderName,
+      isCustomOverride: true,
+      permission: override.permission,
+    };
+  }
+  const subName = sanitizePlaylistFolderName(playlist?.name || 'Study Queue');
+  const rootName = (rootFolderName || activeFolderHandle?.name || '').trim();
+  return {
+    folderName: subName,
+    pathLabel: rootName ? `${rootName} / ${subName}` : subName,
+    isCustomOverride: false,
+    permission: activeFolderHandle ? 'granted' : 'none',
+  };
+}
+
+/**
+ * Resolve (and optionally create) the target directory handle for a playlist:
+ * 1. Uses the playlist's saved custom folder override in IndexedDB if present & granted.
+ * 2. Otherwise resolves/creates `<rootDirHandle>/<sanitizedPlaylistName>`.
+ * 3. Falls back to `rootDirHandle` if `playlist` is omitted/standalone.
+ */
+export async function getPlaylistSubfolderHandle(
+  rootDirHandle,
+  playlist,
+  { create = true } = {}
+) {
+  const playlistId = playlist?.id || '';
+  if (playlistId && playlistFolderOverrides.has(playlistId)) {
+    const override = playlistFolderOverrides.get(playlistId);
+    if (override?.handle) {
+      let perm = override.permission;
+      if (typeof override.handle.queryPermission === 'function') {
+        perm = await override.handle
+          .queryPermission({ mode: create ? 'readwrite' : 'read' })
+          .catch(() => 'denied');
+        override.permission = perm;
+      } else {
+        perm = 'granted';
+      }
+      if (perm === 'granted') {
+        knownPlaylistSubfolders.set(playlistId, override.handle);
+        return override.handle;
+      }
+    }
+  }
+
+  const root = rootDirHandle || activeFolderHandle;
+  if (!root) return null;
+
+  if (!playlist || (!playlist.name && !playlistId)) {
+    return root;
+  }
+
+  const subName = sanitizePlaylistFolderName(playlist.name);
+  try {
+    const subHandle = await root.getDirectoryHandle(subName, { create: Boolean(create) });
+    if (playlistId && subHandle) {
+      knownPlaylistSubfolders.set(playlistId, subHandle);
+    }
+    return subHandle;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pick a custom directory override specifically for one playlist without changing the global Device Folder.
+ */
+export async function pickPlaylistCustomFolder(playlistId) {
+  if (!isFolderStorageSupported()) {
+    throw new Error('Direct Device Folder storage is not supported in this browser.');
+  }
+  if (!playlistId) {
+    throw new Error('Missing playlist ID.');
+  }
+
+  const handle = await window.showDirectoryPicker({
+    id: `studymedia-pl-${String(playlistId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'custom'}`,
+    mode: 'readwrite',
+  });
+
+  let permission = 'granted';
+  if (typeof handle.queryPermission === 'function') {
+    permission = await handle.queryPermission({ mode: 'readwrite' });
+    if (permission !== 'granted' && typeof handle.requestPermission === 'function') {
+      permission = await handle.requestPermission({ mode: 'readwrite' });
+    }
+  }
+
+  const db = await getFolderDB();
+  await db.put(HANDLE_STORE, handle, `${PLAYLIST_OVERRIDE_PREFIX}${playlistId}`);
+
+  playlistFolderOverrides.set(playlistId, {
+    handle,
+    folderName: handle.name || 'Custom Folder',
+    permission,
+  });
+  if (permission === 'granted') {
+    knownPlaylistSubfolders.set(playlistId, handle);
+  }
+
+  return {
+    playlistId,
+    folderName: handle.name || 'Custom Folder',
+    permission,
+    handle,
+    overrides: listPlaylistFolderOverrides(),
+  };
+}
+
+/**
+ * Reset a playlist's custom folder override back to the default `<RootFolder>/<PlaylistName>` subfolder.
+ */
+export async function resetPlaylistCustomFolder(playlistId) {
+  if (!playlistId) return listPlaylistFolderOverrides();
+  playlistFolderOverrides.delete(playlistId);
+  knownPlaylistSubfolders.delete(playlistId);
+  try {
+    const db = await getFolderDB();
+    await db.delete(HANDLE_STORE, `${PLAYLIST_OVERRIDE_PREFIX}${playlistId}`);
+  } catch {
+    // ignore
+  }
+  return listPlaylistFolderOverrides();
 }
 
 /**
@@ -117,6 +345,7 @@ export async function getStoredFolderStatus() {
 
   try {
     const db = await getFolderDB();
+    await hydratePlaylistFolderOverrides(db);
     const handle = await db.get(HANDLE_STORE, PRIMARY_HANDLE_KEY);
     if (!handle) {
       activeFolderHandle = null;
@@ -126,6 +355,7 @@ export async function getStoredFolderStatus() {
         folderName: null,
         permission: 'none',
         handle: null,
+        overrides: listPlaylistFolderOverrides(),
       };
     }
 
@@ -146,6 +376,7 @@ export async function getStoredFolderStatus() {
       folderName: handle.name || 'StudyMedia',
       permission, // 'granted' | 'prompt' | 'denied'
       handle,
+      overrides: listPlaylistFolderOverrides(),
     };
   } catch {
     activeFolderHandle = null;
@@ -155,6 +386,7 @@ export async function getStoredFolderStatus() {
       folderName: null,
       permission: 'none',
       handle: null,
+      overrides: listPlaylistFolderOverrides(),
     };
   }
 }
@@ -490,10 +722,21 @@ export async function saveStreamToFolder(
 
     const savedSubsCount = await writeSubtitlesToDir(dir, stem, subtitles);
 
+    registerBoundItemLocation(videoId, {
+      dirHandle: dir,
+      fileHandle: finalHandle,
+      fileName: finalName,
+      ext: cleanExt,
+      mimeType: cleanExt === 'mp3' ? 'audio/mpeg' : mimeType || 'video/mp4',
+      sizeBytes: bytesWritten,
+      isExternalFile: false,
+    });
+
     return {
       file: finalFile,
       localBlobId: `folder:${stem}`,
       storageBackend: 'folder',
+      storageSource: 'folder',
       fileName: finalName,
       sizeBytes: bytesWritten,
       mimeType: cleanExt === 'mp3' ? 'audio/mpeg' : mimeType || 'video/mp4',
@@ -557,9 +800,20 @@ export async function saveMediaToFolder(
     }
   }
 
+  registerBoundItemLocation(videoId, {
+    dirHandle: dir,
+    fileHandle,
+    fileName: mediaFileName,
+    ext: cleanExt,
+    mimeType: isAudio ? 'audio/mpeg' : mimeType || 'video/mp4',
+    sizeBytes: blob.size,
+    isExternalFile: false,
+  });
+
   return {
     localBlobId: `folder:${stem}`,
     storageBackend: 'folder',
+    storageSource: 'folder',
     fileName: mediaFileName,
     sizeBytes: blob.size,
     mimeType: isAudio ? 'audio/mpeg' : mimeType || 'video/mp4',
@@ -568,14 +822,16 @@ export async function saveMediaToFolder(
 }
 
 /**
- * Write an AI-dubbed 128kbps MP3 track directly to the linked Device Folder as {videoId}.dub.{lang}.mp3.
+ * Write an AI-dubbed 128kbps MP3 track directly to the linked Device Folder (or the item's playlist subfolder)
+ * as {videoId}.dub.{lang}.mp3.
  */
 export async function saveDubToFolder(
   videoId,
   { lang = 'es', blob },
   handleOverride = null
 ) {
-  const dir = await ensureWritableHandle(handleOverride);
+  const bound = getBoundItemLocation(videoId);
+  const dir = await ensureWritableHandle(handleOverride || bound?.dirHandle || activeFolderHandle);
   if (!dir || !blob) return null;
 
   const stem = toSafeFileStem(videoId);
@@ -599,32 +855,9 @@ export async function saveDubToFolder(
   };
 }
 
-/**
- * Read a media file ({videoId}.mp4 or {videoId}.mp3) plus any matching {videoId}.{lang}.vtt captions
- * directly from the linked Device Folder as a zero-copy disk-backed File/Blob.
- */
-export async function readMediaFromFolder(videoId, handleOverride = null) {
-  const dir = handleOverride || activeFolderHandle;
-  if (!dir || !videoId) return null;
-
-  const stem = toSafeFileStem(videoId);
-  let mediaFile = null;
-  let ext = null;
-
-  for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
-    try {
-      const fh = await dir.getFileHandle(`${stem}.${candidateExt}`);
-      mediaFile = await fh.getFile();
-      ext = candidateExt;
-      break;
-    } catch {
-      // try next extension
-    }
-  }
-
-  if (!mediaFile) return null;
-
+async function collectSubtitlesFromDir(dir, stem) {
   const subtitles = [];
+  if (!dir || !stem) return subtitles;
   const vttPrefix = `${stem}.`;
   try {
     for await (const [name, entry] of dir.entries()) {
@@ -649,8 +882,86 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
   } catch {
     // ignore directory iteration error
   }
-
   subtitles.sort((a, b) => a.lang.length - b.lang.length || a.lang.localeCompare(b.lang));
+  return subtitles;
+}
+
+/**
+ * Read a media file ({videoId}.mp4 / .mp3 OR a fuzzy-bound external filename inside a playlist subfolder)
+ * plus any matching {videoId}.{lang}.vtt captions directly from disk as a zero-copy File/Blob.
+ */
+export async function readMediaFromFolder(videoId, handleOverride = null) {
+  if (!videoId) return null;
+  const stem = toSafeFileStem(videoId);
+  const bound = boundItemLocations.get(stem);
+
+  let mediaFile = null;
+  let ext = null;
+  let resolvedDir = null;
+
+  // 1) Fast path: bound file handle (supports both per-playlist subfolders & fuzzy-matched external files!)
+  if (bound && (!handleOverride || handleOverride === bound.dirHandle)) {
+    try {
+      if (bound.fileHandle) {
+        mediaFile = await bound.fileHandle.getFile();
+      } else if (bound.dirHandle && bound.fileName) {
+        const fh = await bound.dirHandle.getFileHandle(bound.fileName);
+        mediaFile = await fh.getFile();
+      }
+      if (mediaFile) {
+        ext =
+          bound.ext ||
+          (mediaFile.name.includes('.') ? mediaFile.name.split('.').pop().toLowerCase() : 'mp4');
+        resolvedDir = bound.dirHandle;
+      }
+    } catch {
+      // File moved/deleted on disk -> fall through to directory probing
+      mediaFile = null;
+    }
+  }
+
+  // 2) Probe candidate directories (explicit override -> bound dir -> known playlist subfolders -> root folder)
+  if (!mediaFile) {
+    const candidateDirs = [];
+    if (handleOverride) {
+      candidateDirs.push(handleOverride);
+    } else {
+      if (bound?.dirHandle) candidateDirs.push(bound.dirHandle);
+      for (const subDir of knownPlaylistSubfolders.values()) {
+        if (subDir && !candidateDirs.includes(subDir)) candidateDirs.push(subDir);
+      }
+      if (activeFolderHandle && !candidateDirs.includes(activeFolderHandle)) {
+        candidateDirs.push(activeFolderHandle);
+      }
+    }
+
+    for (const dir of candidateDirs) {
+      if (!dir) continue;
+      for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
+        try {
+          const fh = await dir.getFileHandle(`${stem}.${candidateExt}`);
+          mediaFile = await fh.getFile();
+          ext = candidateExt;
+          resolvedDir = dir;
+          registerBoundItemLocation(videoId, {
+            dirHandle: dir,
+            fileHandle: fh,
+            fileName: mediaFile.name,
+            ext,
+            sizeBytes: mediaFile.size,
+          });
+          break;
+        } catch {
+          // try next extension
+        }
+      }
+      if (mediaFile) break;
+    }
+  }
+
+  if (!mediaFile) return null;
+
+  const subtitles = await collectSubtitlesFromDir(resolvedDir || handleOverride || activeFolderHandle, stem);
 
   const fallbackMime =
     ext === 'mp3'
@@ -669,15 +980,20 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
     blob: mediaFile,
     subtitles,
     storageBackend: 'folder',
+    storageSource: 'folder',
   };
 }
 
 /**
- * Read a specific AI-dubbed MP3 ({videoId}.dub.{lang}.mp3) from the linked Device Folder.
+ * Read a specific AI-dubbed MP3 ({videoId}.dub.{lang}.mp3) from the item's playlist subfolder or root folder.
  */
 export async function readDubFromFolder(videoId, dubIdOrLang, handleOverride = null) {
-  const dir = handleOverride || activeFolderHandle;
-  if (!dir || !videoId || !dubIdOrLang) return null;
+  if (!videoId || !dubIdOrLang) return null;
+  const bound = getBoundItemLocation(videoId);
+  const candidateDirs = handleOverride
+    ? [handleOverride]
+    : [bound?.dirHandle, activeFolderHandle].filter(Boolean);
+  if (candidateDirs.length === 0) return null;
 
   const stem = toSafeFileStem(videoId);
   const raw = String(dubIdOrLang).trim();
@@ -689,80 +1005,104 @@ export async function readDubFromFolder(videoId, dubIdOrLang, handleOverride = n
       .replace(/[^a-z0-9_-]/g, '');
   if (!safeLang) return null;
 
-  try {
-    const fh = await dir.getFileHandle(`${stem}.dub.${safeLang}.mp3`);
-    const file = await fh.getFile();
-    return {
-      id: raw.startsWith('dub:') ? raw : `dub:${safeLang}:folder`,
-      lang: safeLang,
-      label: formatLangLabel(safeLang),
-      blob: file,
-      sizeBytes: file.size,
-      storageBackend: 'folder',
-    };
-  } catch {
-    return null;
+  for (const dir of candidateDirs) {
+    try {
+      const fh = await dir.getFileHandle(`${stem}.dub.${safeLang}.mp3`);
+      const file = await fh.getFile();
+      return {
+        id: raw.startsWith('dub:') ? raw : `dub:${safeLang}:folder`,
+        lang: safeLang,
+        label: formatLangLabel(safeLang),
+        blob: file,
+        sizeBytes: file.size,
+        storageBackend: 'folder',
+      };
+    } catch {
+      // try next candidate dir
+    }
   }
+  return null;
 }
 
 /**
- * List all AI-dubbed MP3 tracks ({videoId}.dub.{lang}.mp3) present in the linked Device Folder for a video.
+ * List all AI-dubbed MP3 tracks ({videoId}.dub.{lang}.mp3) present in the item's playlist subfolder or root folder.
  */
 export async function listFolderDubs(videoId, handleOverride = null) {
-  const dir = handleOverride || activeFolderHandle;
-  if (!dir || !videoId) return [];
+  if (!videoId) return [];
+  const bound = getBoundItemLocation(videoId);
+  const candidateDirs = handleOverride
+    ? [handleOverride]
+    : [bound?.dirHandle, activeFolderHandle].filter(Boolean);
+  if (candidateDirs.length === 0) return [];
 
   const stem = toSafeFileStem(videoId);
   const prefix = `${stem}.dub.`;
   const dubs = [];
+  const seenLangs = new Set();
 
-  try {
-    for await (const [name, entry] of dir.entries()) {
-      if (entry.kind !== 'file') continue;
-      if (!name.startsWith(prefix) || !name.toLowerCase().endsWith('.mp3')) continue;
-      const lang = name.slice(prefix.length, -4).split('.')[0].toLowerCase();
-      if (!lang) continue;
-      let sizeBytes = 0;
-      try {
-        const f = await entry.getFile();
-        sizeBytes = f.size;
-      } catch {
-        // ignore
+  for (const dir of candidateDirs) {
+    try {
+      for await (const [name, entry] of dir.entries()) {
+        if (entry.kind !== 'file') continue;
+        if (!name.startsWith(prefix) || !name.toLowerCase().endsWith('.mp3')) continue;
+        const lang = name.slice(prefix.length, -4).split('.')[0].toLowerCase();
+        if (!lang || seenLangs.has(lang)) continue;
+        seenLangs.add(lang);
+        let sizeBytes = 0;
+        try {
+          const f = await entry.getFile();
+          sizeBytes = f.size;
+        } catch {
+          // ignore
+        }
+        dubs.push({
+          id: `dub:${lang}:folder`,
+          lang,
+          label: formatLangLabel(lang),
+          voice: '',
+          r2Key: null,
+          sizeBytes,
+          isLocalCached: true,
+          storageBackend: 'folder',
+        });
       }
-      dubs.push({
-        id: `dub:${lang}:folder`,
-        lang,
-        label: formatLangLabel(lang),
-        voice: '',
-        r2Key: null,
-        sizeBytes,
-        isLocalCached: true,
-        storageBackend: 'folder',
-      });
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   return dubs;
 }
 
 /**
- * Delete {videoId}.mp4 / .mp3 and associated {videoId}.{lang}.vtt files from the linked Device Folder.
+ * Delete {videoId}.mp4 / .mp3 (or bound external file) and associated {videoId}.{lang}.vtt files from disk.
  */
 export async function deleteMediaFromFolder(
   videoId,
   { includeDubs = false } = {},
   handleOverride = null
 ) {
-  const dir = await ensureWritableHandle(handleOverride);
-  if (!dir || !videoId) return false;
-
+  if (!videoId) return false;
   const stem = toSafeFileStem(videoId);
+  const bound = boundItemLocations.get(stem);
+  const targetDir = await ensureWritableHandle(
+    handleOverride || bound?.dirHandle || activeFolderHandle
+  );
+  if (!targetDir) return false;
+
   let removedAny = false;
+
+  if (bound?.fileName && (!handleOverride || handleOverride === bound.dirHandle)) {
+    try {
+      await targetDir.removeEntry(bound.fileName);
+      removedAny = true;
+    } catch {
+      // file didn't exist
+    }
+  }
 
   for (const ext of ['mp4', 'mp3', 'webm', 'm4a']) {
     try {
-      await dir.removeEntry(`${stem}.${ext}`);
+      await targetDir.removeEntry(`${stem}.${ext}`);
       removedAny = true;
     } catch {
       // file didn't exist
@@ -772,7 +1112,7 @@ export async function deleteMediaFromFolder(
   const prefix = `${stem}.`;
   try {
     const toRemove = [];
-    for await (const [name, entry] of dir.entries()) {
+    for await (const [name, entry] of targetDir.entries()) {
       if (entry.kind !== 'file' || !name.startsWith(prefix)) continue;
       const lower = name.toLowerCase();
       if (lower.endsWith('.vtt')) {
@@ -782,23 +1122,27 @@ export async function deleteMediaFromFolder(
       }
     }
     for (const fname of toRemove) {
-      await dir.removeEntry(fname).catch(() => {});
+      await targetDir.removeEntry(fname).catch(() => {});
     }
   } catch {
     // ignore
   }
 
+  unregisterBoundItemLocation(videoId);
   return removedAny;
 }
 
 /**
- * Single-pass scan of the linked Device Folder for auto-binding playlist items by {videoId}.{mp4|mp3}.
- * Returns a Map keyed by filename stem -> { stem, fileName, ext, mimeType, sizeBytes, subtitles: string[], dubs: string[] }.
+ * Detailed single-pass scan of a directory handle:
+ * Returns `{ inventory, mediaFiles }` where:
+ * - `inventory`: Map keyed by stem -> `{ stem, hasMedia, fileName, ext, mimeType, sizeBytes, fileHandle, subtitles, dubs }`
+ * - `mediaFiles`: Array of `{ name, stem, ext, mimeType, sizeBytes, fileHandle }` for scoped fuzzy title matching.
  */
-export async function scanFolderInventory(handleOverride = null) {
+export async function scanFolderDirectoryDetailed(handleOverride = null) {
   const dir = handleOverride || activeFolderHandle;
   const inventory = new Map();
-  if (!dir) return inventory;
+  const mediaFiles = [];
+  if (!dir) return { inventory, mediaFiles };
 
   const ensureEntry = (stem) => {
     if (!inventory.has(stem)) {
@@ -845,6 +1189,33 @@ export async function scanFolderInventory(handleOverride = null) {
       if (mediaMatch) {
         const stem = mediaMatch[1];
         const ext = mediaMatch[2].toLowerCase();
+        const mimeType =
+          ext === 'mp3'
+            ? 'audio/mpeg'
+            : ext === 'm4a'
+            ? 'audio/mp4'
+            : ext === 'webm'
+            ? 'video/webm'
+            : 'video/mp4';
+
+        let sizeBytes = 0;
+        try {
+          const f = await entry.getFile();
+          sizeBytes = f.size;
+        } catch {
+          sizeBytes = 0;
+        }
+        if (sizeBytes <= 0) continue;
+
+        mediaFiles.push({
+          name,
+          stem,
+          ext,
+          mimeType,
+          sizeBytes,
+          fileHandle: entry,
+        });
+
         const rec = ensureEntry(stem);
         // Prefer mp4 over mp3 if both exist in folder
         if (!rec.hasMedia || (rec.ext === 'mp3' && ext === 'mp4')) {
@@ -852,26 +1223,8 @@ export async function scanFolderInventory(handleOverride = null) {
           rec.fileName = name;
           rec.ext = ext;
           rec.fileHandle = entry;
-          rec.mimeType =
-            ext === 'mp3'
-              ? 'audio/mpeg'
-              : ext === 'm4a'
-              ? 'audio/mp4'
-              : ext === 'webm'
-              ? 'video/webm'
-              : 'video/mp4';
-        }
-      }
-    }
-
-    // Populate file sizes for matched media files
-    for (const rec of inventory.values()) {
-      if (rec.hasMedia && rec.fileHandle) {
-        try {
-          const f = await rec.fileHandle.getFile();
-          rec.sizeBytes = f.size;
-        } catch {
-          rec.sizeBytes = 0;
+          rec.mimeType = mimeType;
+          rec.sizeBytes = sizeBytes;
         }
       }
     }
@@ -879,6 +1232,15 @@ export async function scanFolderInventory(handleOverride = null) {
     // Permission lost or directory unreadable
   }
 
+  return { inventory, mediaFiles };
+}
+
+/**
+ * Single-pass scan of the linked Device Folder for auto-binding playlist items by {videoId}.{mp4|mp3}.
+ * Returns a Map keyed by filename stem -> { stem, fileName, ext, mimeType, sizeBytes, subtitles: string[], dubs: string[] }.
+ */
+export async function scanFolderInventory(handleOverride = null) {
+  const { inventory } = await scanFolderDirectoryDetailed(handleOverride);
   return inventory;
 }
 

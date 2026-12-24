@@ -337,11 +337,10 @@ export default function SettingsModal({
             {folderStatus?.supported ? (
               <>
                 <p className="text-[11px] leading-relaxed text-zinc-400">
-                  Saves downloads straight to a real folder on your device as{' '}
-                  <code className="text-zinc-200">{'{videoId}.mp4'}</code> (plus{' '}
-                  <code className="text-zinc-200">.vtt</code> &amp;{' '}
-                  <code className="text-zinc-200">.dub.{'{lang}'}.mp3</code>) and auto-binds
-                  matching files on startup without browser quota limits.
+                  Organizes downloads automatically into per-playlist subfolders (
+                  <code className="text-zinc-200">{'<Folder> / <PlaylistName>'}</code>) and
+                  auto-syncs both Sidecar downloads (<code className="text-zinc-200">{'{videoId}.mp4'}</code>) and
+                  external downloads (&ge;92% title match) without browser quota limits.
                 </p>
                 <p className="mt-1 text-[10px] text-amber-300/90">
                   Tip: Select <strong>&ldquo;Allow on every visit&rdquo;</strong> when your browser
@@ -588,7 +587,7 @@ export default function SettingsModal({
               <div className="border-t border-zinc-800/80 pt-2.5">
                 <label className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
                   <ExternalLink className="h-3 w-3 text-amber-400" />
-                  Tier 2 — Fallback External Downloader URL
+                  External Downloader Base URL
                 </label>
                 <input
                   type="url"
@@ -598,9 +597,9 @@ export default function SettingsModal({
                   className="w-full rounded-lg border border-zinc-700 bg-obsidian-900 px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-amber-500 focus:outline-none"
                 />
                 <p className="mt-1 text-[10px] text-zinc-500">
-                  Used when Home Sidecar is offline. Auto-copies YouTube URL and supports optional{' '}
-                  <code className="text-zinc-300">{'{url}'}</code> or{' '}
-                  <code className="text-zinc-300">{'{id}'}</code> tokens.
+                  Defaults to <code className="text-zinc-300">{DEFAULT_FALLBACK_CONVERTER_URL}</code>. Clicking{' '}
+                  <strong className="text-zinc-300">External Download</strong> copies the YouTube URL, opens this site,
+                  and auto-syncs files saved into each playlist&rsquo;s subfolder.
                 </p>
               </div>
             </div>
@@ -671,7 +670,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v4.2 • Dec 23
+              StudyMedia v4.3 • Dec 24
             </span>
             <div className="flex items-center gap-2">
               <button

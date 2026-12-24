@@ -1,6 +1,7 @@
 const StudyItem = require('../models/StudyItem');
 const UserSettings = require('../models/UserSettings');
 const Playlist = require('../models/Playlist');
+const DownloadQueue = require('../models/DownloadQueue');
 const { ensureDBConnected, getDBStatus } = require('../config/db');
 const { isR2Configured, getR2ConfigDiagnostics } = require('../services/r2Client');
 
@@ -841,5 +842,110 @@ exports.syncPlaylists = async (req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to sync playlists', details: err.message });
+  }
+};
+
+function sanitizeQueueItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const seen = new Set();
+  const clean = [];
+  const validQualities = ['max', '1080p', '720p'];
+
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const item = rawItems[i];
+    if (!item || typeof item !== 'object') continue;
+    const videoId = String(item.videoId || item.itemId || '').trim();
+    if (!videoId || videoId.startsWith('playlist:') || seen.has(videoId)) continue;
+    if (item.status === 'done') continue;
+    seen.add(videoId);
+
+    // Strip transient/non-serializable fields (progress, abort flags, FileSystemFileHandle, error stacks)
+    // and normalize in-flight states ('downloading', 'staged', 'saving', 'cooldown', 'backoff') to 'queued'
+    const rawStatus = String(item.status || 'queued').toLowerCase();
+    let cleanStatus = 'queued';
+    if (rawStatus === 'error') cleanStatus = 'error';
+    else if (rawStatus === 'paused') cleanStatus = 'paused';
+    else cleanStatus = 'queued';
+
+    const cleanQuality = validQualities.includes(item.quality) ? item.quality : 'max';
+    const rawErr =
+      cleanStatus === 'error' && typeof item.error === 'string'
+        ? item.error.split('\n')[0].trim().slice(0, 240)
+        : null;
+
+    clean.push({
+      videoId: videoId.slice(0, 140),
+      url: typeof item.url === 'string' ? item.url.trim().slice(0, 500) : '',
+      title: typeof item.title === 'string' ? item.title.trim().slice(0, 300) : `Lecture (${videoId})`,
+      thumbnail: typeof item.thumbnail === 'string' ? item.thumbnail.trim().slice(0, 500) : null,
+      duration: Number.isFinite(Number(item.duration)) ? Math.max(0, Number(item.duration)) : 0,
+      playlistId:
+        typeof item.playlistId === 'string' && item.playlistId.trim()
+          ? item.playlistId.trim().slice(0, 120)
+          : 'default',
+      format: item.format === 'mp3' ? 'mp3' : 'mp4',
+      quality: cleanQuality,
+      status: cleanStatus,
+      error: rawErr || null,
+      addedAt: Number.isFinite(Number(item.addedAt)) ? Number(item.addedAt) : Date.now(),
+      order: Number.isFinite(Number(item.order)) ? Number(item.order) : clean.length,
+    });
+
+    if (clean.length >= 500) break;
+  }
+
+  clean.sort((a, b) => a.order - b.order);
+  return clean.map((entry, idx) => ({ ...entry, order: idx }));
+}
+
+exports.getDownloadQueue = async (req, res) => {
+  const connected = await ensureDBConnected();
+  if (!connected) {
+    return res.status(503).json({ error: 'MongoDB temporarily unavailable' });
+  }
+
+  try {
+    const doc = await DownloadQueue.findOne({ userId: req.user.id }).lean();
+    return res.json({
+      items: Array.isArray(doc?.items) ? doc.items : [],
+      updatedAt: doc?.updatedAt || 0,
+      serverTime: Date.now(),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load download queue', details: err.message });
+  }
+};
+
+exports.saveDownloadQueue = async (req, res) => {
+  const connected = await ensureDBConnected();
+  if (!connected) {
+    return res.status(503).json({ error: 'MongoDB temporarily unavailable' });
+  }
+
+  try {
+    const cleanItems = sanitizeQueueItems(req.body?.items);
+    const now = Date.now();
+
+    await DownloadQueue.findOneAndUpdate(
+      { userId: req.user.id },
+      {
+        $set: {
+          items: cleanItems,
+          updatedAt: now,
+        },
+        $setOnInsert: {
+          userId: req.user.id,
+        },
+      },
+      { upsert: true }
+    );
+
+    return res.json({
+      saved: true,
+      count: cleanItems.length,
+      updatedAt: now,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to save download queue', details: err.message });
   }
 };

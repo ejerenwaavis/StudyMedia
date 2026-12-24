@@ -83,15 +83,21 @@ import {
   reconnectDeviceFolder,
   unlinkDeviceFolder,
   getActiveFolderHandle,
+  getPlaylistSubfolderHandle,
+  pickPlaylistCustomFolder,
+  resetPlaylistCustomFolder,
+  sanitizePlaylistFolderName,
+  registerBoundItemLocation,
   saveMediaToFolder,
   readMediaFromFolder,
   saveDubToFolder,
   deleteMediaFromFolder,
-  scanFolderInventory,
+  scanFolderDirectoryDetailed,
   cleanupOrphanPartFiles,
   toSafeFileStem,
   migrateIndexedDbItemToFolder,
 } from './storage/folderStorage';
+import { matchPlaylistExternalFiles } from './utils/titleMatcher';
 import {
   checkSidecarHealth,
   extractViaSidecar,
@@ -552,6 +558,9 @@ export default function App() {
     folderName: null,
     permission: isFolderStorageSupported() ? 'none' : 'unsupported',
   }));
+  const [playlistFolderOverrides, setPlaylistFolderOverrides] = useState({});
+  const [isSyncingExternal, setIsSyncingExternal] = useState(false);
+  const [nearMatchesByPlaylist, setNearMatchesByPlaylist] = useState({});
   const [storagePersisted, setStoragePersisted] = useState(false);
   const [fallbackConverterUrl, setFallbackConverterUrl] = useState(
     initialSidecar.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL
@@ -579,6 +588,10 @@ export default function App() {
   const [resumeQueuePromptCount, setResumeQueuePromptCount] = useState(0);
   const sidecarWasOfflineRef = useRef(playlistDownloaderRef.current.isAwaitingReconnect());
   const resumePromptDismissedRef = useRef(false);
+  const initialQueuePulledRef = useRef(false);
+  const queueSyncTimerRef = useRef(null);
+  const externalScanDebounceRef = useRef(null);
+  const externalScanInFlightRef = useRef(false);
 
   const [isRefreshingApp, setIsRefreshingApp] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -759,93 +772,320 @@ export default function App() {
     savePreferredQuality(videoQuality);
   }, [videoQuality]);
 
-  // Auto-bind any matching {videoId}.{mp4|mp3} (+ .vtt / .dub.{lang}.mp3) files in the linked Device Study Folder
-  const bindFolderFilesToPlaylists = useCallback(async (handleOverride = null) => {
-    const dir = handleOverride || getActiveFolderHandle();
-    if (!dir) return 0;
+  // Auto-bind per-playlist subfolder files + legacy root {videoId}.{mp4|mp3} + scoped >=92% external downloads
+  const bindFolderFilesToPlaylists = useCallback(
+    async (handleOverride = null, { manual = false, showAutoToast = true } = {}) => {
+      if (externalScanInFlightRef.current && !manual) return 0;
+      const rootDir = handleOverride || getActiveFolderHandle();
+      const hasAnyCustomOverride = Object.values(playlistFolderOverrides || {}).some(
+        (ov) => ov?.permission === 'granted'
+      );
+      if (!rootDir && !hasAnyCustomOverride) return 0;
 
-    // Startup orphan cleanup: delete leftover *.part staging files from interrupted writes
-    await cleanupOrphanPartFiles(dir).catch(() => 0);
+      externalScanInFlightRef.current = true;
+      if (manual) setIsSyncingExternal(true);
 
-    const inventory = await scanFolderInventory(dir);
-    if (!inventory || inventory.size === 0) return 0;
-
-    let boundCount = 0;
-    const applyBindingToItem = (item) => {
-      if (!item || String(item.id).startsWith('playlist:')) return item;
-      const stem = toSafeFileStem(item.id || item.videoId);
-      const entry = inventory.get(stem);
-      if (!entry) return item;
-
-      let nextDubs = Array.isArray(item.dubs) ? item.dubs : [];
-      if (Array.isArray(entry.dubs) && entry.dubs.length > 0) {
-        const existingLangs = new Set(
-          nextDubs.map((d) => String(d?.lang || '').toLowerCase().split('-')[0])
-        );
-        const addedDubs = entry.dubs
-          .filter((lang) => !existingLangs.has(lang))
-          .map((lang) => ({
-            id: `dub:${lang}:folder`,
-            lang,
-            label: lang.toUpperCase(),
-            voice: '',
-            r2Key: null,
-            sizeBytes: 0,
-            createdAt: new Date().toISOString(),
-          }));
-        if (addedDubs.length > 0) {
-          nextDubs = [...nextDubs, ...addedDubs];
+      try {
+        if (rootDir) {
+          await cleanupOrphanPartFiles(rootDir).catch(() => 0);
         }
+
+        // Scan legacy root folder for deterministic {videoId}.{mp4|mp3} files
+        const rootScan = rootDir
+          ? await scanFolderDirectoryDetailed(rootDir)
+          : { inventory: new Map(), mediaFiles: [] };
+        const rootInventory = rootScan.inventory;
+
+        const currentPlaylists = playlistsRef.current || [];
+        const itemPatchById = new Map();
+        const fuzzySyncedByPlaylist = new Map(); // playlistName -> count
+        const nextNearMatches = {};
+        let totalNewBindings = 0;
+
+        const mergeDubsFromEntry = (item, entryDubs) => {
+          let nextDubs = Array.isArray(item.dubs) ? item.dubs : [];
+          if (Array.isArray(entryDubs) && entryDubs.length > 0) {
+            const existingLangs = new Set(
+              nextDubs.map((d) => String(d?.lang || '').toLowerCase().split('-')[0])
+            );
+            const addedDubs = entryDubs
+              .filter((lang) => !existingLangs.has(lang))
+              .map((lang) => ({
+                id: `dub:${lang}:folder`,
+                lang,
+                label: lang.toUpperCase(),
+                voice: '',
+                r2Key: null,
+                sizeBytes: 0,
+                createdAt: new Date().toISOString(),
+              }));
+            if (addedDubs.length > 0) {
+              nextDubs = [...nextDubs, ...addedDubs];
+            }
+          }
+          return nextDubs;
+        };
+
+        for (const pl of currentPlaylists) {
+          if (!pl || !Array.isArray(pl.items)) continue;
+          const subDir = await getPlaylistSubfolderHandle(rootDir, pl, { create: false });
+
+          let subInventory = new Map();
+          let subMediaFiles = [];
+          if (subDir && subDir !== rootDir) {
+            await cleanupOrphanPartFiles(subDir).catch(() => 0);
+            const subScan = await scanFolderDirectoryDetailed(subDir);
+            subInventory = subScan.inventory;
+            subMediaFiles = subScan.mediaFiles;
+          }
+
+          const claimedFileNames = new Set();
+          const boundInThisPlaylistIds = new Set();
+
+          // Pass 1: Deterministic {videoId}.{ext} match (playlist subfolder preferred over legacy root)
+          // + re-hydration of previously fuzzy-bound external filenames (`item.folderFileName`)
+          for (const item of pl.items) {
+            if (!item || String(item.id).startsWith('playlist:')) continue;
+            const stem = toSafeFileStem(item.id || item.videoId);
+            const subEntry = subInventory.get(stem);
+            const rootEntry = rootInventory.get(stem);
+            const chosenEntry = subEntry?.hasMedia
+              ? subEntry
+              : rootEntry?.hasMedia
+              ? rootEntry
+              : subEntry || rootEntry || null;
+            const chosenDir = subEntry?.hasMedia ? subDir : rootDir;
+
+            if (chosenEntry) {
+              const nextDubs = mergeDubsFromEntry(item, chosenEntry.dubs);
+              if (chosenEntry.hasMedia && chosenDir) {
+                if (subEntry?.hasMedia && subEntry.fileName) {
+                  claimedFileNames.add(subEntry.fileName);
+                }
+                registerBoundItemLocation(item.id, {
+                  dirHandle: chosenDir,
+                  fileHandle: chosenEntry.fileHandle,
+                  fileName: chosenEntry.fileName,
+                  ext: chosenEntry.ext,
+                  mimeType: chosenEntry.mimeType,
+                  sizeBytes: chosenEntry.sizeBytes,
+                  playlistId: pl.id,
+                  isExternalFile: false,
+                });
+                boundInThisPlaylistIds.add(item.id);
+                const targetBlobId = `folder:${stem}`;
+                if (
+                  !item.isOfflineReady ||
+                  item.localBlobId !== targetBlobId ||
+                  nextDubs !== item.dubs
+                ) {
+                  if (!item.isOfflineReady || item.localBlobId !== targetBlobId) {
+                    totalNewBindings += 1;
+                  }
+                  itemPatchById.set(item.id, {
+                    sourceType: 'local',
+                    localBlobId: targetBlobId,
+                    storageBackend: 'folder',
+                    storageSource: 'folder',
+                    folderFileName: chosenEntry.fileName,
+                    isOfflineReady: true,
+                    mimeType: chosenEntry.mimeType || item.mimeType || 'video/mp4',
+                    sizeBytes: chosenEntry.sizeBytes || item.sizeBytes || null,
+                    hasSubtitles: chosenEntry.subtitles.length > 0 || Boolean(item.hasSubtitles),
+                    dubs: nextDubs,
+                    downloadError: null,
+                  });
+                  playlistDownloaderRef.current?.removeItem?.(item.id);
+                }
+                continue;
+              } else if (nextDubs !== item.dubs) {
+                itemPatchById.set(item.id, { dubs: nextDubs });
+              }
+            }
+
+            // Re-verify any previously fuzzy-bound external filename in this playlist's subfolder
+            if (subDir && item.folderFileName) {
+              const existingExtFile = subMediaFiles.find((f) => f.name === item.folderFileName);
+              if (existingExtFile) {
+                claimedFileNames.add(existingExtFile.name);
+                boundInThisPlaylistIds.add(item.id);
+                registerBoundItemLocation(item.id, {
+                  dirHandle: subDir,
+                  fileHandle: existingExtFile.fileHandle,
+                  fileName: existingExtFile.name,
+                  ext: existingExtFile.ext,
+                  mimeType: existingExtFile.mimeType,
+                  sizeBytes: existingExtFile.sizeBytes,
+                  playlistId: pl.id,
+                  isExternalFile: true,
+                });
+                const targetBlobId = `folder:${stem}`;
+                if (!item.isOfflineReady || item.localBlobId !== targetBlobId) {
+                  totalNewBindings += 1;
+                  itemPatchById.set(item.id, {
+                    sourceType: 'local',
+                    localBlobId: targetBlobId,
+                    storageBackend: 'folder',
+                    storageSource: 'folder',
+                    folderFileName: existingExtFile.name,
+                    isOfflineReady: true,
+                    mimeType: existingExtFile.mimeType || item.mimeType || 'video/mp4',
+                    sizeBytes: existingExtFile.sizeBytes || item.sizeBytes || null,
+                    downloadError: null,
+                  });
+                }
+              }
+            }
+          }
+
+          // Pass 2: Playlist-Scoped Fuzzy Filename-to-Title Matching (>= 92% auto-bind, 75–91% near-match guard)
+          if (subDir && subMediaFiles.length > 0) {
+            const unclaimedFiles = subMediaFiles.filter((f) => !claimedFileNames.has(f.name));
+            const unlinkedItems = pl.items.filter(
+              (it) =>
+                it &&
+                !String(it.id).startsWith('playlist:') &&
+                !it.isOfflineReady &&
+                !boundInThisPlaylistIds.has(it.id) &&
+                !itemPatchById.get(it.id)?.isOfflineReady
+            );
+
+            if (unclaimedFiles.length > 0 && unlinkedItems.length > 0) {
+              const { autoMatches, nearMatches } = matchPlaylistExternalFiles(
+                unclaimedFiles,
+                unlinkedItems
+              );
+
+              for (const match of autoMatches) {
+                const { file, item } = match;
+                const stem = toSafeFileStem(item.id || item.videoId);
+                const targetBlobId = `folder:${stem}`;
+                registerBoundItemLocation(item.id, {
+                  dirHandle: subDir,
+                  fileHandle: file.fileHandle,
+                  fileName: file.name,
+                  ext: file.ext,
+                  mimeType: file.mimeType,
+                  sizeBytes: file.sizeBytes,
+                  playlistId: pl.id,
+                  isExternalFile: true,
+                });
+                itemPatchById.set(item.id, {
+                  sourceType: 'local',
+                  localBlobId: targetBlobId,
+                  storageBackend: 'folder',
+                  storageSource: 'folder',
+                  folderFileName: file.name,
+                  isOfflineReady: true,
+                  mimeType: file.mimeType || item.mimeType || 'video/mp4',
+                  sizeBytes: file.sizeBytes || item.sizeBytes || null,
+                  downloadError: null,
+                  updatedAt: Date.now(),
+                });
+                // Remove from pending/paused/failed download queue immediately
+                playlistDownloaderRef.current?.removeItem?.(item.id);
+                totalNewBindings += 1;
+                fuzzySyncedByPlaylist.set(
+                  pl.name,
+                  (fuzzySyncedByPlaylist.get(pl.name) || 0) + 1
+                );
+              }
+
+              if (nearMatches.length > 0) {
+                for (const nm of nearMatches) {
+                  console.info(
+                    `[External Auto-Sync Near-Match] "${nm.file.name}" ~ "${nm.item.title}" (${Math.round(
+                      nm.score * 100
+                    )}% in "${pl.name}") — held for manual review`
+                  );
+                }
+                nextNearMatches[pl.id] = nearMatches.map((nm) => ({
+                  fileName: nm.file.name,
+                  ext: nm.file.ext,
+                  mimeType: nm.file.mimeType,
+                  sizeBytes: nm.file.sizeBytes,
+                  fileHandle: nm.file.fileHandle,
+                  dirHandle: subDir,
+                  itemId: nm.item.id,
+                  itemTitle: nm.item.title,
+                  score: nm.score,
+                }));
+              }
+            }
+          }
+        }
+
+        setNearMatchesByPlaylist(nextNearMatches);
+
+        if (itemPatchById.size > 0) {
+          setPlaylists((prev) =>
+            prev.map((pl) => {
+              let changed = false;
+              const nextItems = (pl.items || []).map((item) => {
+                const patch = itemPatchById.get(item.id);
+                if (!patch) return item;
+                changed = true;
+                return { ...item, ...patch };
+              });
+              return changed ? { ...pl, items: nextItems } : pl;
+            })
+          );
+
+          setHistoryItems((prev) =>
+            prev.map((item) => {
+              const patch = itemPatchById.get(item.id);
+              return patch ? { ...item, ...patch } : item;
+            })
+          );
+        }
+
+        if (fuzzySyncedByPlaylist.size > 0 && (showAutoToast || manual)) {
+          const entries = Array.from(fuzzySyncedByPlaylist.entries());
+          if (entries.length === 1) {
+            const [plName, count] = entries[0];
+            showNotice(
+              `Auto-synced ${count} file${count === 1 ? '' : 's'} in ${plName}`,
+              'success'
+            );
+          } else {
+            const totalFuzzy = entries.reduce((sum, [, c]) => sum + c, 0);
+            showNotice(
+              `Auto-synced ${totalFuzzy} files across ${entries.length} playlists`,
+              'success'
+            );
+          }
+        } else if (manual) {
+          const nearCount = Object.values(nextNearMatches).reduce(
+            (sum, arr) => sum + (arr?.length || 0),
+            0
+          );
+          if (totalNewBindings > 0) {
+            showNotice(
+              `Synced ${totalNewBindings} offline file${totalNewBindings === 1 ? '' : 's'} from Device Folder!`,
+              'success'
+            );
+          } else if (nearCount > 0) {
+            showNotice(
+              `Found ${nearCount} near-match file${
+                nearCount === 1 ? '' : 's'
+              } (75–91%) — review in playlist header to bind.`,
+              'info'
+            );
+          } else {
+            showNotice('Scanned playlist subfolders — all matching files are already synced.', 'info');
+          }
+        }
+
+        return totalNewBindings;
+      } finally {
+        externalScanInFlightRef.current = false;
+        if (manual) setIsSyncingExternal(false);
       }
+    },
+    [playlistFolderOverrides, showNotice]
+  );
 
-      if (!entry.hasMedia) {
-        return nextDubs !== item.dubs ? { ...item, dubs: nextDubs } : item;
-      }
-
-      const targetBlobId = `folder:${stem}`;
-      if (
-        item.isOfflineReady &&
-        item.localBlobId === targetBlobId &&
-        nextDubs === item.dubs
-      ) {
-        return item;
-      }
-
-      boundCount += 1;
-      return {
-        ...item,
-        sourceType: 'local',
-        localBlobId: targetBlobId,
-        storageBackend: 'folder',
-        isOfflineReady: true,
-        mimeType: entry.mimeType || item.mimeType || 'video/mp4',
-        sizeBytes: entry.sizeBytes || item.sizeBytes || null,
-        hasSubtitles: entry.subtitles.length > 0 || Boolean(item.hasSubtitles),
-        dubs: nextDubs,
-        downloadError: null,
-      };
-    };
-
-    setPlaylists((prev) =>
-      prev.map((pl) => {
-        let changed = false;
-        const nextItems = (pl.items || []).map((item) => {
-          const updated = applyBindingToItem(item);
-          if (updated !== item) changed = true;
-          return updated;
-        });
-        return changed ? { ...pl, items: nextItems } : pl;
-      })
-    );
-
-    setHistoryItems((prev) =>
-      prev.map((item) => applyBindingToItem(item))
-    );
-
-    return boundCount;
-  }, []);
-
-  // Startup: request persistent IndexedDB storage (Safari/iOS/Firefox protection) + auto-connect Device Folder
+  // Startup: request persistent IndexedDB storage + auto-connect Device Folder & per-playlist overrides
   useEffect(() => {
     let cancelled = false;
     requestPersistentStorage().then((res) => {
@@ -860,8 +1100,17 @@ export default function App() {
         folderName: status.folderName,
         permission: status.permission,
       });
-      if (status.permission === 'granted' && status.handle) {
-        await bindFolderFilesToPlaylists(status.handle);
+      if (status.overrides) {
+        setPlaylistFolderOverrides(status.overrides);
+      }
+      const hasOverrideGranted = Object.values(status.overrides || {}).some(
+        (ov) => ov?.permission === 'granted'
+      );
+      if ((status.permission === 'granted' && status.handle) || hasOverrideGranted) {
+        await bindFolderFilesToPlaylists(status.handle || null, {
+          manual: false,
+          showAutoToast: true,
+        });
       }
     });
 
@@ -869,6 +1118,130 @@ export default function App() {
       cancelled = true;
     };
   }, [bindFolderFilesToPlaylists]);
+
+  // Auto-scan playlist subfolders when tab regains focus / visibility (debounced 1.2s)
+  useEffect(() => {
+    const triggerDebouncedScan = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const hasOverride = Object.values(playlistFolderOverrides || {}).some(
+        (ov) => ov?.permission === 'granted'
+      );
+      if (!getActiveFolderHandle() && !hasOverride) return;
+      if (externalScanDebounceRef.current) {
+        clearTimeout(externalScanDebounceRef.current);
+      }
+      externalScanDebounceRef.current = setTimeout(() => {
+        bindFolderFilesToPlaylists(null, { manual: false, showAutoToast: true }).catch(() => {});
+      }, 1200);
+    };
+
+    window.addEventListener('focus', triggerDebouncedScan);
+    document.addEventListener('visibilitychange', triggerDebouncedScan);
+    return () => {
+      if (externalScanDebounceRef.current) clearTimeout(externalScanDebounceRef.current);
+      window.removeEventListener('focus', triggerDebouncedScan);
+      document.removeEventListener('visibilitychange', triggerDebouncedScan);
+    };
+  }, [playlistFolderOverrides, bindFolderFilesToPlaylists]);
+
+  const handlePickPlaylistFolder = useCallback(
+    async (playlistId) => {
+      if (!playlistId) return;
+      try {
+        const res = await pickPlaylistCustomFolder(playlistId);
+        if (res?.overrides) {
+          setPlaylistFolderOverrides(res.overrides);
+        }
+        const targetPl = playlistsRef.current.find((p) => p.id === playlistId);
+        await bindFolderFilesToPlaylists(null, { manual: false, showAutoToast: true });
+        showNotice(
+          `Set "${targetPl?.name || 'Playlist'}" folder to "${res.folderName}"!`,
+          'success'
+        );
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          showNotice(err?.message || 'Could not pick playlist folder.', 'error');
+        }
+      }
+    },
+    [bindFolderFilesToPlaylists, showNotice]
+  );
+
+  const handleResetPlaylistFolder = useCallback(
+    async (playlistId) => {
+      if (!playlistId) return;
+      const nextOverrides = await resetPlaylistCustomFolder(playlistId);
+      setPlaylistFolderOverrides(nextOverrides);
+      const targetPl = playlistsRef.current.find((p) => p.id === playlistId);
+      const subName = sanitizePlaylistFolderName(targetPl?.name || 'Study Queue');
+      await bindFolderFilesToPlaylists(null, { manual: false, showAutoToast: false });
+      showNotice(
+        `Reset to default subfolder "${
+          folderStatus?.folderName ? `${folderStatus.folderName} / ${subName}` : subName
+        }".`,
+        'info'
+      );
+    },
+    [folderStatus?.folderName, bindFolderFilesToPlaylists, showNotice]
+  );
+
+  const handleSyncExternalFiles = useCallback(
+    async (manual = true) => {
+      await bindFolderFilesToPlaylists(null, { manual, showAutoToast: true });
+    },
+    [bindFolderFilesToPlaylists]
+  );
+
+  const handleBindNearMatch = useCallback(
+    (playlistId, nearMatch) => {
+      if (!nearMatch?.itemId || !nearMatch?.fileHandle || !nearMatch?.dirHandle) return;
+      const stem = toSafeFileStem(nearMatch.itemId);
+      const targetBlobId = `folder:${stem}`;
+      registerBoundItemLocation(nearMatch.itemId, {
+        dirHandle: nearMatch.dirHandle,
+        fileHandle: nearMatch.fileHandle,
+        fileName: nearMatch.fileName,
+        ext: nearMatch.ext,
+        mimeType: nearMatch.mimeType,
+        sizeBytes: nearMatch.sizeBytes,
+        playlistId,
+        isExternalFile: true,
+      });
+      updateItemAcrossAll(nearMatch.itemId, (existing) => ({
+        ...existing,
+        sourceType: 'local',
+        localBlobId: targetBlobId,
+        storageBackend: 'folder',
+        storageSource: 'folder',
+        folderFileName: nearMatch.fileName,
+        isOfflineReady: true,
+        mimeType: nearMatch.mimeType || existing.mimeType || 'video/mp4',
+        sizeBytes: nearMatch.sizeBytes || existing.sizeBytes || null,
+        downloadError: null,
+        updatedAt: Date.now(),
+      }));
+      playlistDownloaderRef.current?.removeItem?.(nearMatch.itemId);
+      setNearMatchesByPlaylist((prev) => {
+        const next = { ...prev };
+        const filtered = (next[playlistId] || []).filter(
+          (nm) => nm.fileName !== nearMatch.fileName && nm.itemId !== nearMatch.itemId
+        );
+        if (filtered.length > 0) next[playlistId] = filtered;
+        else delete next[playlistId];
+        return next;
+      });
+      showNotice(`Bound "${nearMatch.fileName}" for offline playback!`, 'success');
+    },
+    [updateItemAcrossAll, showNotice]
+  );
+
+  const handleDismissNearMatches = useCallback((playlistId) => {
+    setNearMatchesByPlaylist((prev) => {
+      const next = { ...prev };
+      delete next[playlistId];
+      return next;
+    });
+  }, []);
 
   const handleLinkDeviceFolder = useCallback(async () => {
     try {
@@ -1204,12 +1577,64 @@ export default function App() {
     ]
   );
 
-  // 1) Initial authenticated app load & login: ALWAYS pull GET /api/playlists BEFORE allowing any PUT
+  const scheduleRemoteQueuePush = useCallback(
+    (serializedQueueItems) => {
+      if (!isOnline || !auth?.token || !initialQueuePulledRef.current) return;
+      if (queueSyncTimerRef.current) {
+        clearTimeout(queueSyncTimerRef.current);
+      }
+      queueSyncTimerRef.current = setTimeout(() => {
+        authFetch('/api/queue', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: Array.isArray(serializedQueueItems)
+              ? serializedQueueItems
+              : playlistDownloaderRef.current.getSerializableQueueForSync(),
+          }),
+        }).catch(() => {});
+      }, 800);
+    },
+    [isOnline, auth?.token]
+  );
+
+  const pullDownloadQueueFromServer = useCallback(async () => {
+    if (!isOnline || !auth?.token) return;
+    try {
+      const res = await authFetch('/api/queue');
+      if (!res.ok) return;
+      const qData = await res.json().catch(() => ({}));
+      const offlineIds = new Set();
+      for (const pl of playlistsRef.current || []) {
+        for (const it of pl?.items || []) {
+          if (it?.isOfflineReady && it?.id) offlineIds.add(it.id);
+        }
+      }
+      initialQueuePulledRef.current = true;
+      const mergedRes = playlistDownloaderRef.current.mergeRemoteQueue(qData?.items || [], {
+        offlineItemIds: offlineIds,
+      });
+      if (mergedRes?.addedFromRemote > 0 && !playlistDownloaderRef.current.isRunning()) {
+        sidecarWasOfflineRef.current = true;
+      }
+    } catch {
+      // Allow subsequent queue mutations to sync even if initial GET timed out transiently
+      initialQueuePulledRef.current = true;
+    }
+  }, [isOnline, auth?.token]);
+
+  // 1) Initial authenticated app load & login: ALWAYS pull GET /api/playlists & GET /api/queue BEFORE allowing PUT
   useEffect(() => {
     if (!isOnline || !auth?.token) return;
     initialServerSyncDoneRef.current = false;
-    pullPlaylistsFromServer({ includeState: true, notifyOnComplete: false });
-  }, [workspaceId, isOnline, auth?.token]);
+    initialQueuePulledRef.current = false;
+    pullPlaylistsFromServer({ includeState: true, notifyOnComplete: false }).finally(() => {
+      pullDownloadQueueFromServer();
+    });
+    return () => {
+      if (queueSyncTimerRef.current) clearTimeout(queueSyncTimerRef.current);
+    };
+  }, [workspaceId, isOnline, auth?.token, pullDownloadQueueFromServer]);
 
   // 2) Cross-device auto-refresh on window focus & tab visibilitychange (throttled to 15s)
   useEffect(() => {
@@ -1874,15 +2299,27 @@ export default function App() {
         let blobId = `local-upgrade:${targetItem.id}:${Date.now()}`;
         let storageBackend = 'idb';
 
-        // Prefer writing directly to the linked Device Study Folder ({videoId}.mp4/.mp3 + .vtt)
-        if (getActiveFolderHandle()) {
+        // Prefer writing directly to the playlist's subfolder inside the linked Device Study Folder ({videoId}.mp4/.mp3 + .vtt)
+        const ownerPl =
+          playlistsRef.current.find((pl) => pl.items?.some((it) => it.id === targetItem.id)) ||
+          activePlaylist;
+        const targetSubDir = await getPlaylistSubfolderHandle(
+          getActiveFolderHandle(),
+          ownerPl,
+          { create: true }
+        );
+        if (targetSubDir) {
           try {
-            const savedFolder = await saveMediaToFolder(targetItem.id, {
-              blob: file,
-              mimeType: resolvedMime,
-              ext: info.isAudio ? 'mp3' : 'mp4',
-              subtitles: cleanSubs,
-            });
+            const savedFolder = await saveMediaToFolder(
+              targetItem.id,
+              {
+                blob: file,
+                mimeType: resolvedMime,
+                ext: info.isAudio ? 'mp3' : 'mp4',
+                subtitles: cleanSubs,
+              },
+              targetSubDir
+            );
             blobId = savedFolder.localBlobId;
             storageBackend = 'folder';
           } catch {
@@ -1960,6 +2397,11 @@ export default function App() {
   playlistDownloaderRef.current.configure({
     getSidecarConfig: () => ({ sidecarUrl, sidecarApiKey }),
     getPrimarySubLang: () => preferredCaptionLang || 'en',
+    resolvePlaylistObj: (plId) =>
+      (playlistsRef.current || []).find((p) => p.id === plId) || null,
+    onQueuePersist: (serializedItems) => {
+      scheduleRemoteQueuePush(serializedItems);
+    },
     checkStorageCap: ensureStorageUnderCap,
     onStorageCapReached: (msg) => {
       showNotice(msg || 'Storage cap reached — paused remaining downloads', 'info');
@@ -2093,12 +2535,13 @@ export default function App() {
 
       return await playlistDownloaderRef.current.enqueue(targetItem, {
         playlistId: activePlaylist.id,
+        playlistName: activePlaylist.name,
         format,
         quality: effectiveQuality,
         autoPlayOnComplete: activeItemIdRef.current === targetItem.id,
       });
     },
-    [videoQuality, activePlaylist.id, showNotice]
+    [videoQuality, activePlaylist.id, activePlaylist.name, showNotice]
   );
 
   const handleCancelQueuedDownload = useCallback((itemId) => {
@@ -2117,6 +2560,7 @@ export default function App() {
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
       const res = await playlistDownloaderRef.current.enqueue(playlist.items || [], {
         playlistId: playlist.id,
+        playlistName: playlist.name,
         format,
         quality: effectiveQuality,
       });
@@ -2136,6 +2580,7 @@ export default function App() {
       const effectiveQuality = normalizeVideoQuality(qualityOverride || videoQuality);
       const res = await playlistDownloaderRef.current.enqueue(selectedList, {
         playlistId: activePlaylist.id,
+        playlistName: activePlaylist.name,
         format,
         quality: effectiveQuality,
       });
@@ -2144,7 +2589,7 @@ export default function App() {
       }
       return res;
     },
-    [videoQuality, activePlaylist.id, showNotice]
+    [videoQuality, activePlaylist.id, activePlaylist.name, showNotice]
   );
 
   const handleTogglePausePlaylistDownload = useCallback(() => {
@@ -2997,6 +3442,12 @@ export default function App() {
         }
       }
 
+      const targetSubDir =
+        (await getPlaylistSubfolderHandle(dir, activePlaylist, { create: true })) || dir;
+      const targetSubName = playlistFolderOverrides?.[activePlaylist?.id]?.folderName
+        ? playlistFolderOverrides[activePlaylist.id].folderName
+        : `${folderName} / ${sanitizePlaylistFolderName(activePlaylist?.name || 'Study Queue')}`;
+
       let savedCount = 0;
       let failedCount = 0;
 
@@ -3007,14 +3458,14 @@ export default function App() {
             type: 'folder',
             current: idx + 1,
             total: selectedItems.length,
-            label: `Saving "${item.title || item.id}" to ${folderName}...`,
+            label: `Saving "${item.title || item.id}" to ${targetSubName}...`,
           });
 
           try {
             const patch = await migrateIndexedDbItemToFolder(
               item,
               { getMediaFile, deleteMediaFile },
-              dir
+              targetSubDir
             );
             updateItemAcrossAll(item.id, (existing) => ({
               ...existing,
@@ -3031,7 +3482,7 @@ export default function App() {
           showNotice(
             `Saved ${savedCount} lecture${
               savedCount === 1 ? '' : 's'
-            } directly to Study Folder "${folderName}"${
+            } directly to "${targetSubName}"${
               failedCount > 0 ? ` (${failedCount} failed)` : '!'
             }`,
             'success'
@@ -3041,7 +3492,7 @@ export default function App() {
         setBulkProgress(null);
       }
     },
-    [folderStatus, updateItemAcrossAll, showNotice]
+    [folderStatus, activePlaylist, playlistFolderOverrides, updateItemAcrossAll, showNotice]
   );
 
   // Bulk Save to Cloud: sequentially uploads checked offline items (Folder or IndexedDB) to Cloudflare R2
@@ -3772,6 +4223,14 @@ export default function App() {
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
+  const activePlaylistFolderLabel = playlistFolderOverrides?.[activePlaylist?.id]?.folderName
+    ? playlistFolderOverrides[activePlaylist.id].folderName
+    : folderStatus?.folderName
+    ? `${folderStatus.folderName} / ${sanitizePlaylistFolderName(
+        activePlaylist?.name || 'Study Queue'
+      )}`
+    : sanitizePlaylistFolderName(activePlaylist?.name || 'Study Queue');
+
   const sharedQueueProps = {
     playlists,
     activePlaylistId: activePlaylist.id,
@@ -3793,7 +4252,16 @@ export default function App() {
     bulkProgress,
     syncingPlaylistIds,
     folderStatus,
+    playlistFolderOverrides,
+    onLinkDeviceFolder: handleLinkDeviceFolder,
     onReconnectDeviceFolder: handleReconnectDeviceFolder,
+    onPickPlaylistFolder: handlePickPlaylistFolder,
+    onResetPlaylistFolder: handleResetPlaylistFolder,
+    onSyncExternalFiles: handleSyncExternalFiles,
+    isSyncingExternal,
+    nearMatchesByPlaylist,
+    onBindNearMatch: handleBindNearMatch,
+    onDismissNearMatches: handleDismissNearMatches,
     onSelectPlaylist: handleSelectPlaylist,
     onCreatePlaylist: handleCreatePlaylist,
     onRenamePlaylist: handleRenamePlaylist,
@@ -4209,6 +4677,7 @@ export default function App() {
                   captionsEnabled={captionsEnabled}
                   preferredCaptionLang={preferredCaptionLang}
                   fallbackConverterUrl={fallbackConverterUrl}
+                  playlistFolderLabel={activePlaylistFolderLabel}
                   extractingItemId={extractingItemId}
                   extractProgress={extractProgress}
                   extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
@@ -4274,6 +4743,7 @@ export default function App() {
                     captionsEnabled={captionsEnabled}
                     preferredCaptionLang={preferredCaptionLang}
                     fallbackConverterUrl={fallbackConverterUrl}
+                    playlistFolderLabel={activePlaylistFolderLabel}
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}
@@ -4538,6 +5008,7 @@ export default function App() {
                     captionsEnabled={captionsEnabled}
                     preferredCaptionLang={preferredCaptionLang}
                     fallbackConverterUrl={fallbackConverterUrl}
+                    playlistFolderLabel={activePlaylistFolderLabel}
                     extractingItemId={extractingItemId}
                     extractProgress={extractProgress}
                     extractError={extractError?.itemId === activeItem?.id ? extractError.message : null}

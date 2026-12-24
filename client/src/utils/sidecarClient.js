@@ -3,7 +3,7 @@
  * and configurable Tier 2 external downloader fallback.
  */
 
-export const DEFAULT_FALLBACK_CONVERTER_URL = 'https://ytmp3.gl/';
+export const DEFAULT_FALLBACK_CONVERTER_URL = 'https://ytmp3.cc/';
 export const SIDECAR_STORAGE_KEY = 'studymedia_sidecar_v1';
 export const QUALITY_STORAGE_KEY = 'studymedia_video_quality_v1';
 export const VIDEO_QUALITY_OPTIONS = [

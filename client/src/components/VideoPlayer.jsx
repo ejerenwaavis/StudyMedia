@@ -77,6 +77,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     captionsEnabled = false,
     preferredCaptionLang = 'en',
     fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
+  playlistFolderLabel = 'Study Queue',
     extractingItemId = null,
     extractProgress = null,
     extractError = null,
@@ -616,7 +617,10 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     if (externalUrl) {
       await copyTextToClipboard(externalUrl);
       setCopiedUrl(true);
-      onNotify?.('Link copied! Paste it in the downloader tab.', 'success');
+      onNotify?.(
+        `URL copied — save the file into '${playlistFolderLabel || 'Study Queue'}' to auto-sync.`,
+        'success'
+      );
       setTimeout(() => setCopiedUrl(false), 2500);
     }
 
@@ -626,7 +630,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
       externalUrl || '',
       rawId.startsWith('playlist:') ? '' : rawId
     );
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    window.open(targetUrl, '_blank', 'noopener');
   };
 
   const handleReplaceFileSelect = (e) => {
@@ -1054,6 +1058,16 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                 <ExternalLink className="h-3 w-3" />
                 {source?.sourceType === 'youtube' ? 'Open in YouTube' : 'Open Original Link'}
               </a>
+
+              <button
+                type="button"
+                onClick={handleOpenExternalDownloader}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 font-semibold text-amber-300 transition hover:bg-amber-500/25"
+                title={`Copy URL & open external downloader — save into '${playlistFolderLabel}' to auto-sync`}
+              >
+                <Download className="h-3 w-3" />
+                External Download
+              </button>
             </div>
           )}
         </div>

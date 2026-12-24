@@ -56,6 +56,7 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
+import { sanitizePlaylistFolderName } from '../storage/folderStorage';
 import { getExternalUrl, isAudioItem, TRUSTED_DOWNLOADERS } from '../utils/sourceDetector';
 import {
   buildConverterUrl,
@@ -476,9 +477,31 @@ function SortableQueueCard({
                   ) : (
                     <>
                       <Copy className="h-2.5 w-2.5" />
-                      URL
+                      Copy URL
                     </>
                   )}
+                </button>
+
+                <a
+                  href={externalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
+                  title={item.sourceType === 'youtube' ? 'Open in YouTube' : 'Open original link'}
+                >
+                  <ExternalLink className="h-2.5 w-2.5" />
+                  {item.sourceType === 'youtube' ? 'YouTube' : 'Open'}
+                </a>
+
+                <button
+                  type="button"
+                  onClick={(e) => onOpenExternalConverter(e, item)}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25"
+                  title="Copy YouTube URL & open External Downloader (auto-syncs when saved to playlist subfolder)"
+                >
+                  <Download className="h-2.5 w-2.5" />
+                  External Download
                 </button>
 
                 <button
@@ -489,10 +512,10 @@ function SortableQueueCard({
                       ? 'bg-amber-500/20 text-amber-300'
                       : 'bg-obsidian-800/90 text-zinc-300 hover:bg-obsidian-700 hover:text-white'
                   }`}
-                  title="Download & import local offline copy"
+                  title="Manually import a local file"
                 >
-                  <Download className="h-2.5 w-2.5" />
-                  Local
+                  <Upload className="h-2.5 w-2.5" />
+                  Import
                 </button>
 
                 {sidecarConfigured &&
@@ -753,7 +776,16 @@ export default function QueuePanel({
   bulkProgress = null,
   syncingPlaylistIds = {},
   folderStatus = null,
+  playlistFolderOverrides = {},
+  onLinkDeviceFolder,
   onReconnectDeviceFolder,
+  onPickPlaylistFolder,
+  onResetPlaylistFolder,
+  onSyncExternalFiles,
+  isSyncingExternal = false,
+  nearMatchesByPlaylist = {},
+  onBindNearMatch,
+  onDismissNearMatches,
   onSelectPlaylist,
   onCreatePlaylist,
   onRenamePlaylist,
@@ -796,10 +828,13 @@ export default function QueuePanel({
   const [playlistFormMode, setPlaylistFormMode] = useState(null);
   const [playlistNameDraft, setPlaylistNameDraft] = useState('');
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [showNearMatchReview, setShowNearMatchReview] = useState(false);
 
   const replaceTargetRef = useRef(null);
   const replaceInputRef = useRef(null);
   const sortMenuRef = useRef(null);
+  const folderMenuRef = useRef(null);
 
   useEffect(() => {
     try {
@@ -809,10 +844,30 @@ export default function QueuePanel({
     }
   }, [viewMode]);
 
-  // Clear bulk selection when switching playlists
+  // Clear bulk selection & popovers when switching playlists
   useEffect(() => {
     setSelectedIds(new Set());
+    setFolderMenuOpen(false);
+    setShowNearMatchReview(false);
   }, [activePlaylistId]);
+
+  useEffect(() => {
+    if (!folderMenuOpen) return;
+    const onPointerDown = (e) => {
+      if (folderMenuRef.current && !folderMenuRef.current.contains(e.target)) {
+        setFolderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setFolderMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [folderMenuOpen]);
 
   useEffect(() => {
     if (!sortMenuOpen) return;
@@ -944,10 +999,10 @@ export default function QueuePanel({
     }
   };
 
-  const handleCopyUrl = async (e, item) => {
+  const handleCopyUrl = async (e, item, silentToast = false) => {
     e.stopPropagation();
     const url = getExternalUrl(item);
-    if (!url) return;
+    if (!url) return false;
     try {
       await navigator.clipboard.writeText(url);
     } catch {
@@ -959,15 +1014,31 @@ export default function QueuePanel({
       document.body.removeChild(ta);
     }
     setCopiedId(item.id);
-    onNotify?.('Link copied!', 'success');
+    if (!silentToast) {
+      onNotify?.('Link copied!', 'success');
+    }
     setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 2000);
+    return true;
   };
+
+  const activePlaylistOverride = activePlaylist?.id
+    ? playlistFolderOverrides[activePlaylist.id] || null
+    : null;
+  const defaultSubfolderName = sanitizePlaylistFolderName(activePlaylist?.name || 'Study Queue');
+  const activeFolderPathLabel = activePlaylistOverride?.folderName
+    ? activePlaylistOverride.folderName
+    : folderStatus?.folderName
+    ? `${folderStatus.folderName} / ${defaultSubfolderName}`
+    : defaultSubfolderName;
+  const activeNearMatches = activePlaylist?.id
+    ? nearMatchesByPlaylist[activePlaylist.id] || []
+    : [];
 
   const handleOpenExternalConverter = async (e, item) => {
     e.stopPropagation();
     const url = getExternalUrl(item);
     if (url) {
-      await handleCopyUrl(e, item);
+      await handleCopyUrl(e, item, true);
     }
     const rawId = item.youtubeVideoId || item.videoId || item.id || '';
     const target = buildConverterUrl(
@@ -975,7 +1046,11 @@ export default function QueuePanel({
       url || '',
       rawId.startsWith('playlist:') ? '' : rawId
     );
-    window.open(target, '_blank', 'noopener,noreferrer');
+    window.open(target, '_blank', 'noopener');
+    onNotify?.(
+      `URL copied — save the file into '${activeFolderPathLabel}' to auto-sync.`,
+      'success'
+    );
   };
 
   const triggerReplaceFile = (e, item) => {
@@ -1271,6 +1346,135 @@ export default function QueuePanel({
               <span className="hidden xl:inline">New</span>
             </button>
 
+            {/* Per-Playlist Subfolder Button + Popover */}
+            {folderStatus?.supported && activePlaylist && (
+              <div ref={folderMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setFolderMenuOpen((prev) => !prev)}
+                  title={`Playlist folder: ${activeFolderPathLabel}`}
+                  aria-label="Playlist download folder"
+                  className={`relative rounded-xl border p-1.5 transition ${
+                    folderMenuOpen || activePlaylistOverride
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : folderStatus?.permission === 'granted'
+                      ? 'border-zinc-800 bg-obsidian-950 text-emerald-400/90 hover:border-emerald-500/40 hover:text-emerald-300'
+                      : 'border-zinc-800 bg-obsidian-950 text-zinc-400 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  {folderStatus?.permission === 'granted' || activePlaylistOverride ? (
+                    <FolderCheck className="h-3.5 w-3.5" />
+                  ) : (
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  )}
+                  {activePlaylistOverride && (
+                    <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400" />
+                  )}
+                </button>
+
+                {folderMenuOpen && (
+                  <div className="absolute right-0 top-full z-40 mt-1.5 w-64 space-y-2 rounded-xl border border-zinc-800 bg-obsidian-950 p-2.5 text-[11px] shadow-2xl backdrop-blur-md">
+                    <div>
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                        Playlist Download Subfolder
+                      </p>
+                      <p className="mt-0.5 break-words font-mono text-[11px] font-semibold text-emerald-300">
+                        {activeFolderPathLabel}
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-zinc-500">
+                        {activePlaylistOverride
+                          ? 'Using custom folder override for this playlist.'
+                          : folderStatus?.linked
+                          ? 'Auto-created inside your Device Study Folder.'
+                          : 'Link your Device Study Folder or pick a folder specifically for this playlist.'}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1 border-t border-zinc-800/80 pt-2">
+                      {!folderStatus?.linked && onLinkDeviceFolder && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setFolderMenuOpen(false);
+                            await onLinkDeviceFolder();
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-left text-[11px] font-bold text-black transition hover:bg-emerald-400"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                          Link Root Device Folder...
+                        </button>
+                      )}
+
+                      {folderStatus?.linked &&
+                        folderStatus?.permission !== 'granted' &&
+                        onReconnectDeviceFolder && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setFolderMenuOpen(false);
+                              await onReconnectDeviceFolder();
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded-lg bg-amber-500 px-2.5 py-1.5 text-left text-[11px] font-bold text-black transition hover:bg-amber-400"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                            Reconnect &ldquo;{folderStatus.folderName}&rdquo;
+                          </button>
+                        )}
+
+                      {onPickPlaylistFolder && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setFolderMenuOpen(false);
+                            await onPickPlaylistFolder(activePlaylist.id);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-lg border border-zinc-700 bg-obsidian-800 px-2.5 py-1.5 text-left text-[11px] font-semibold text-zinc-200 transition hover:border-emerald-500/40 hover:text-white"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                          Pick Custom Playlist Folder...
+                        </button>
+                      )}
+
+                      {activePlaylistOverride && onResetPlaylistFolder && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setFolderMenuOpen(false);
+                            await onResetPlaylistFolder(activePlaylist.id);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-lg border border-zinc-800 px-2.5 py-1.5 text-left text-[11px] font-medium text-zinc-400 transition hover:border-amber-500/40 hover:text-amber-300"
+                        >
+                          <FolderX className="h-3.5 w-3.5 shrink-0" />
+                          Reset to Default ({defaultSubfolderName})
+                        </button>
+                      )}
+
+                      {onSyncExternalFiles &&
+                        (folderStatus?.permission === 'granted' ||
+                          activePlaylistOverride?.permission === 'granted') && (
+                          <button
+                            type="button"
+                            disabled={isSyncingExternal}
+                            onClick={async () => {
+                              setFolderMenuOpen(false);
+                              await onSyncExternalFiles(true);
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-left text-[11px] font-semibold text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                isSyncingExternal ? 'animate-spin' : ''
+                              }`}
+                            />
+                            Sync External Files Now
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {activePlaylist?.isOwner !== false && (
               <>
                 {hasYouTubeSource && (
@@ -1338,8 +1542,8 @@ export default function QueuePanel({
             )}
           </div>
 
-          {/* Filter Pill (All | Downloaded) + Selective Bulk Mode Toggle */}
-          <div className="flex items-center justify-between gap-1.5">
+          {/* Filter Pill (All | Downloaded) + Sync External Files + Selective Bulk Mode Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex items-center rounded-xl border border-zinc-800 bg-obsidian-950 p-0.5 text-[11px] font-semibold">
               <button
                 type="button"
@@ -1366,26 +1570,114 @@ export default function QueuePanel({
               </button>
             </div>
 
-            <button
-              type="button"
-              disabled={visibleQueue.length === 0 && !bulkMode}
-              onClick={() => {
-                setBulkMode((prev) => {
-                  const next = !prev;
-                  if (!next) setSelectedIds(new Set());
-                  return next;
-                });
-              }}
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
-                bulkMode
-                  ? 'border-amber-500/60 bg-amber-500 text-black'
-                  : 'border-zinc-800 bg-obsidian-950 text-zinc-300 hover:border-zinc-700 hover:text-white'
-              }`}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-              {bulkMode ? 'Done' : 'Select'}
-            </button>
+            <div className="flex items-center gap-1.5">
+              {folderStatus?.supported &&
+                onSyncExternalFiles &&
+                (folderStatus?.linked || activePlaylistOverride) && (
+                  <button
+                    type="button"
+                    disabled={isSyncingExternal}
+                    onClick={() => {
+                      if (
+                        folderStatus?.linked &&
+                        folderStatus?.permission !== 'granted' &&
+                        !activePlaylistOverride
+                      ) {
+                        onReconnectDeviceFolder?.();
+                      } else {
+                        onSyncExternalFiles(true);
+                      }
+                    }}
+                    title={`Scan '${activeFolderPathLabel}' for externally downloaded files (≥92% title match)`}
+                    className="inline-flex items-center gap-1 rounded-xl border border-zinc-800 bg-obsidian-950 px-2 py-1 text-[11px] font-semibold text-emerald-300 transition hover:border-emerald-500/40 hover:text-emerald-200 disabled:opacity-45"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${isSyncingExternal ? 'animate-spin' : ''}`}
+                    />
+                    <span>Sync External Files</span>
+                  </button>
+                )}
+
+              <button
+                type="button"
+                disabled={visibleQueue.length === 0 && !bulkMode}
+                onClick={() => {
+                  setBulkMode((prev) => {
+                    const next = !prev;
+                    if (!next) setSelectedIds(new Set());
+                    return next;
+                  });
+                }}
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
+                  bulkMode
+                    ? 'border-amber-500/60 bg-amber-500 text-black'
+                    : 'border-zinc-800 bg-obsidian-950 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                }`}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                {bulkMode ? 'Done' : 'Select'}
+              </button>
+            </div>
           </div>
+
+          {/* Near-Match Guard Indicator (75% <= similarity < 92% — manual review, never silent-bound) */}
+          {activeNearMatches.length > 0 && (
+            <div className="space-y-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-2 text-[10px]">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNearMatchReview((prev) => !prev)}
+                  className="flex min-w-0 items-center gap-1.5 text-left font-semibold text-amber-300 hover:text-amber-200"
+                >
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {activeNearMatches.length} unmatched file
+                    {activeNearMatches.length === 1 ? '' : 's'} in &lsquo;{activeFolderPathLabel}&rsquo;
+                    (75–91% title match — click to review)
+                  </span>
+                </button>
+                {onDismissNearMatches && (
+                  <button
+                    type="button"
+                    onClick={() => onDismissNearMatches(activePlaylist.id)}
+                    title="Dismiss near-match notice"
+                    className="shrink-0 rounded p-0.5 text-zinc-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              {showNearMatchReview && (
+                <div className="space-y-1.5 border-t border-amber-500/20 pt-1.5">
+                  {activeNearMatches.map((nm) => (
+                    <div
+                      key={`${nm.fileName}:${nm.itemId}`}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-obsidian-950/85 px-2 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-mono text-[10px] text-zinc-200" title={nm.fileName}>
+                          File: {nm.fileName}
+                        </p>
+                        <p className="truncate text-[10px] text-zinc-400" title={nm.itemTitle}>
+                          Closest ({Math.round(nm.score * 100)}%): {nm.itemTitle}
+                        </p>
+                      </div>
+                      {onBindNearMatch && (
+                        <button
+                          type="button"
+                          onClick={() => onBindNearMatch(activePlaylist.id, nm)}
+                          className="shrink-0 rounded-md bg-emerald-500 px-2 py-1 text-[10px] font-bold text-black hover:bg-emerald-400"
+                        >
+                          Bind
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Bulk Select Helper Row & Action Bar */}
           {bulkMode && (
