@@ -53,6 +53,8 @@ import {
   FolderOpen,
   FolderCheck,
   CheckSquare,
+  MoreHorizontal,
+  MoreVertical,
 } from 'lucide-react';
 import { formatTime } from '../utils/youtube';
 import { formatBytes } from '../storage/mediaDB';
@@ -131,6 +133,7 @@ function SortableQueueCard({
   onCancelQueuedDownload,
   videoQuality = 'max',
   tab,
+  reorderMode = false,
 }) {
   const itemId = item.id || item.videoId;
   const {
@@ -167,6 +170,30 @@ function SortableQueueCard({
   const isQueuedWaiting = queueEntry?.status === 'queued';
   const isPausedWaiting = queueEntry?.status === 'paused';
   const isErrorRetryable = queueEntry?.status === 'error';
+  const [itemMenuOpen, setItemMenuOpen] = useState(false);
+  const itemMenuRef = useRef(null);
+  const itemMenuTriggerRef = useRef(null);
+
+  useEffect(() => {
+    if (!itemMenuOpen) return undefined;
+    const onPointerDown = (event) => {
+      if (
+        !itemMenuRef.current?.contains(event.target) &&
+        !itemMenuTriggerRef.current?.contains(event.target)
+      ) {
+        setItemMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setItemMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [itemMenuOpen]);
 
   return (
     <div
@@ -210,7 +237,7 @@ function SortableQueueCard({
         )}
 
         {/* Dedicated Touch-Safe Drag Handle (touchAction: none ONLY on the grip!) */}
-        {isSortable && !bulkMode && (
+        {reorderMode && isSortable && (
           <button
             type="button"
             {...attributes}
@@ -282,56 +309,38 @@ function SortableQueueCard({
         <div className="min-w-0 flex-1">
           <p
             title={item.title || `Lecture (${itemId})`}
-            className={`break-words text-xs font-semibold leading-snug ${
-              isDetailsView ? 'line-clamp-3' : 'line-clamp-2'
-            } ${isActive ? 'text-amber-300' : 'text-zinc-100'}`}
+            className={`line-clamp-2 break-words text-xs font-semibold leading-snug ${
+              isActive ? 'text-amber-300' : 'text-zinc-100'
+            }`}
           >
             {item.title || `Lecture (${itemId})`}
           </p>
 
-          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500">
-            <span className="flex items-center gap-1 font-mono">
-              <Clock className="h-2.5 w-2.5" />
-              {item.duration > 0
-                ? `${item.lastPosition > 0 ? `${formatTime(item.lastPosition)} / ` : ''}${formatTime(
-                    item.duration
-                  )}`
-                : item.lastPosition > 0
-                ? formatTime(item.lastPosition)
-                : 'Ready'}
-            </span>
-
-            {item.isOfflineReady && (
-              <span
-                title={
-                  isFolderStored
+          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-zinc-500">
+            <span
+              title={
+                item.isOfflineReady
+                  ? isFolderStored
                     ? 'Stored directly in your linked Device Study Folder'
                     : 'Stored offline in browser IndexedDB'
-                }
-                className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-400"
-              >
-                {isFolderStored ? (
-                  <FolderCheck className="h-2.5 w-2.5" />
-                ) : (
-                  <HardDrive className="h-2.5 w-2.5" />
-                )}
-                {isFolderStored ? 'Folder' : 'Offline'}
-                {item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
-              </span>
-            )}
-
-            {item.isOfflineReady && item.resolution && (
-              <span
-                title={`Downloaded video resolution: ${item.resolution}`}
-                className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
-                  item.resolution === '4K' || item.resolution === '1440p' || item.resolution === '1080p'
-                    ? 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
-                    : 'bg-zinc-800 text-zinc-300'
-                }`}
-              >
-                {item.resolution}
-              </span>
-            )}
+                  : 'Ready to download'
+              }
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
+                item.isOfflineReady
+                  ? 'bg-emerald-500/15 text-emerald-400'
+                  : 'bg-zinc-800/80 text-zinc-400'
+              }`}
+            >
+              {item.isOfflineReady ? (
+                <>
+                  {isFolderStored ? <FolderCheck className="h-2.5 w-2.5" /> : <HardDrive className="h-2.5 w-2.5" />}
+                  Offline{item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
+                  {item.resolution ? ` • ${item.resolution}` : ''}
+                </>
+              ) : (
+                'Ready'
+              )}
+            </span>
 
             {item.r2Key && (
               <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-300">
@@ -396,6 +405,49 @@ function SortableQueueCard({
             )}
           </div>
         </div>
+
+        {!bulkMode && (
+          <div ref={itemMenuTriggerRef} className="relative flex shrink-0 items-center gap-0.5">
+            {!item.isOfflineReady && (
+              <button
+                type="button"
+                disabled={isActivelyDownloading || isQueuedWaiting || isStagedWaiting || isPausedWaiting}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (sidecarConfigured && item.sourceType === 'youtube') {
+                    onFetchViaSidecar?.(item, 'mp4', videoQuality);
+                  } else {
+                    onOpenExternalConverter(event, item);
+                  }
+                }}
+                title={sidecarConfigured ? 'Download with Sidecar' : 'Open External Downloader'}
+                aria-label={sidecarConfigured ? 'Download with Sidecar' : 'External Download'}
+                className="rounded-md p-1.5 text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-40"
+              >
+                {isActivelyDownloading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : sidecarConfigured ? (
+                  <Server className="h-4 w-4" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                setItemMenuOpen((open) => !open);
+              }}
+              title="More item actions"
+              aria-label="More item actions"
+              aria-expanded={itemMenuOpen}
+              className="rounded-md p-1.5 text-zinc-400 hover:bg-obsidian-800 hover:text-white"
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Live Inline Progress Bar for Actively Downloading Item */}
@@ -454,12 +506,13 @@ function SortableQueueCard({
       )}
 
       {/* Compact Non-Overlapping Footer Action Row */}
-      {!bulkMode && (
+      {!bulkMode && itemMenuOpen && (
         <div
+          ref={itemMenuRef}
           onClick={(e) => e.stopPropagation()}
-          className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/60 pt-1.5"
+          className="absolute right-2 top-full z-40 mt-1 flex max-h-[min(70vh,28rem)] w-[min(20rem,calc(100vw-2rem))] flex-col gap-1 overflow-y-auto rounded-xl border border-zinc-800 bg-obsidian-950 p-2 shadow-2xl"
         >
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-col items-stretch gap-1" onClick={() => setItemMenuOpen(false)}>
             {/* Online item actions */}
             {!item.isOfflineReady && externalUrl && (
               <>
@@ -659,8 +712,8 @@ function SortableQueueCard({
           </div>
 
           {/* One-Thumb Move Up / Down & Remove Controls */}
-          <div className="flex items-center gap-0.5">
-            {tab === 'queue' && onMoveQueueItem && (
+          <div className="flex items-center justify-between gap-1 border-t border-zinc-800 pt-1">
+            {tab === 'queue' && reorderMode && onMoveQueueItem && (
               <>
                 <button
                   type="button"
@@ -829,12 +882,17 @@ export default function QueuePanel({
   const [playlistNameDraft, setPlaylistNameDraft] = useState('');
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [playlistActionsOpen, setPlaylistActionsOpen] = useState(false);
+  const [reorderMode, setReorderMode] = useState(false);
   const [showNearMatchReview, setShowNearMatchReview] = useState(false);
 
   const replaceTargetRef = useRef(null);
   const replaceInputRef = useRef(null);
   const sortMenuRef = useRef(null);
   const folderMenuRef = useRef(null);
+  const downloadMenuRef = useRef(null);
+  const playlistActionsRef = useRef(null);
 
   useEffect(() => {
     try {
@@ -848,6 +906,8 @@ export default function QueuePanel({
   useEffect(() => {
     setSelectedIds(new Set());
     setFolderMenuOpen(false);
+    setDownloadMenuOpen(false);
+    setPlaylistActionsOpen(false);
     setShowNearMatchReview(false);
   }, [activePlaylistId]);
 
@@ -886,6 +946,30 @@ export default function QueuePanel({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [sortMenuOpen]);
+
+  useEffect(() => {
+    if (!downloadMenuOpen && !playlistActionsOpen) return undefined;
+    const onPointerDown = (event) => {
+      if (downloadMenuRef.current && !downloadMenuRef.current.contains(event.target)) {
+        setDownloadMenuOpen(false);
+      }
+      if (playlistActionsRef.current && !playlistActionsRef.current.contains(event.target)) {
+        setPlaylistActionsOpen(false);
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setDownloadMenuOpen(false);
+        setPlaylistActionsOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [downloadMenuOpen, playlistActionsOpen]);
 
   const sidecarQueueById = useMemo(() => {
     const map = new Map();
@@ -976,7 +1060,7 @@ export default function QueuePanel({
   const canReorder =
     tab === 'queue' &&
     filterMode === 'all' &&
-    !bulkMode &&
+    reorderMode &&
     activePlaylist?.isOwner !== false;
 
   const sensors = useSensors(
@@ -1318,8 +1402,274 @@ export default function QueuePanel({
 
       {/* Named Playlist Switcher Bar, Filter (All | Downloaded), Select Mode & Download Queue */}
       {tab === 'queue' && (
-        <div className="mb-2.5 shrink-0 space-y-2">
-          <div className="flex items-center gap-1.5">
+        <div className="mb-2 shrink-0">
+          <div className="flex min-w-0 items-center gap-1">
+            <select
+              value={activePlaylist?.id || ''}
+              onChange={(event) => onSelectPlaylist?.(event.target.value)}
+              aria-label="Select active playlist"
+              className="min-w-0 flex-1 truncate rounded-lg border border-zinc-800 bg-obsidian-950 px-2 py-1.5 text-[11px] font-semibold text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+            >
+              {playlists.map((pl) => (
+                <option key={pl.id} value={pl.id} className="bg-obsidian-950 text-zinc-100">
+                  {pl.isOwner === false ? `[Shared] ${pl.name}` : pl.name} ({pl.items.length})
+                </option>
+              ))}
+            </select>
+
+            <div className="flex shrink-0 items-center rounded-lg border border-zinc-800 bg-obsidian-950 p-0.5 text-[10px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`rounded-md px-1.5 py-1 ${
+                  filterMode === 'all' ? 'bg-obsidian-800 text-white' : 'text-zinc-400'
+                }`}
+              >
+                All ({queue.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('downloaded')}
+                className={`rounded-md px-1.5 py-1 ${
+                  filterMode === 'downloaded'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-zinc-400'
+                }`}
+              >
+                Offline ({downloadedCount})
+              </button>
+            </div>
+
+            <div ref={downloadMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setDownloadMenuOpen((open) => !open)}
+                aria-label="Playlist download options"
+                aria-expanded={downloadMenuOpen}
+                title={`Download Playlist Offline (${pendingYouTubeCount})`}
+                className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-bold ${
+                  downloadMenuOpen || pendingYouTubeCount > 0
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-zinc-800 bg-obsidian-950 text-zinc-400'
+                }`}
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{pendingYouTubeCount}</span>
+              </button>
+              {downloadMenuOpen && (
+                <div className="absolute right-0 top-full z-50 mt-1.5 w-[min(19rem,calc(100vw-2rem))] space-y-2 rounded-xl border border-zinc-800 bg-obsidian-950 p-2.5 shadow-2xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-zinc-400">Format</span>
+                    <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                      {['mp4', 'mp3'].map((format) => (
+                        <button
+                          key={format}
+                          type="button"
+                          onClick={() => setBatchFormat(format)}
+                          className={`rounded px-2 py-1 uppercase ${
+                            batchFormat === format
+                              ? 'bg-emerald-500 text-black'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {format}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {batchFormat === 'mp4' && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold text-zinc-400">Quality</span>
+                      <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                        {VIDEO_QUALITY_OPTIONS.map((option) => (
+                          <button
+                            key={option.id}
+                            type="button"
+                            onClick={() => onChangeVideoQuality?.(option.id)}
+                            className={`rounded px-1.5 py-1 ${
+                              videoQuality === option.id
+                                ? 'bg-amber-500 text-black'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!pendingYouTubeCount}
+                    onClick={() => {
+                      if (activePlaylist) {
+                        onStartPlaylistDownload?.(activePlaylist, batchFormat, videoQuality);
+                        setDownloadMenuOpen(false);
+                      }
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download Playlist Offline ({pendingYouTubeCount})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div ref={playlistActionsRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setPlaylistActionsOpen((open) => !open)}
+                aria-label="Playlist actions"
+                aria-expanded={playlistActionsOpen}
+                title="Playlist actions"
+                className={`rounded-lg border p-1.5 ${
+                  playlistActionsOpen
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-zinc-800 bg-obsidian-950 text-zinc-400 hover:text-white'
+                }`}
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+              {playlistActionsOpen && (
+                <div className="absolute right-0 top-full z-50 mt-1.5 max-h-[min(75vh,32rem)] w-[min(17rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-zinc-800 bg-obsidian-950 p-1.5 shadow-2xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaylistFormMode('create');
+                      setPlaylistNameDraft('');
+                      setPlaylistActionsOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-amber-400" /> + New Playlist
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFolderMenuOpen((open) => !open)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-emerald-400" /> Playlist Folder
+                  </button>
+                  {folderMenuOpen && (
+                    <div
+                      ref={folderMenuRef}
+                      className="mx-1 mb-1 space-y-1 rounded-lg border border-zinc-800 bg-obsidian-900 p-2"
+                    >
+                      <p className="truncate px-1 text-[10px] font-semibold text-emerald-300" title={activeFolderPathLabel}>
+                        {activeFolderPathLabel}
+                      </p>
+                      {!folderStatus?.linked && onLinkDeviceFolder && (
+                        <button type="button" onClick={onLinkDeviceFolder} className="w-full rounded px-2 py-1.5 text-left text-[10px] text-zinc-300 hover:bg-obsidian-800">
+                          Link Study Folder
+                        </button>
+                      )}
+                      {folderStatus?.linked && folderStatus.permission !== 'granted' && onReconnectDeviceFolder && (
+                        <button type="button" onClick={onReconnectDeviceFolder} className="w-full rounded px-2 py-1.5 text-left text-[10px] text-amber-300 hover:bg-obsidian-800">
+                          Reconnect Study Folder
+                        </button>
+                      )}
+                      {onPickPlaylistFolder && activePlaylist && (
+                        <button type="button" onClick={() => onPickPlaylistFolder(activePlaylist.id)} className="w-full rounded px-2 py-1.5 text-left text-[10px] text-zinc-300 hover:bg-obsidian-800">
+                          Pick Custom Playlist Folder...
+                        </button>
+                      )}
+                      {activePlaylistOverride && onResetPlaylistFolder && (
+                        <button type="button" onClick={() => onResetPlaylistFolder(activePlaylist.id)} className="w-full rounded px-2 py-1.5 text-left text-[10px] text-zinc-300 hover:bg-obsidian-800">
+                          Reset to Default Folder
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {onSyncExternalFiles && (
+                    <button
+                      type="button"
+                      disabled={isSyncingExternal}
+                      onClick={() => {
+                        if (folderStatus?.linked && folderStatus.permission !== 'granted' && !activePlaylistOverride) {
+                          onReconnectDeviceFolder?.();
+                        } else {
+                          onSyncExternalFiles(true);
+                        }
+                        setPlaylistActionsOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isSyncingExternal ? 'animate-spin' : ''}`} /> Sync External Files
+                    </button>
+                  )}
+                  {hasYouTubeSource && activePlaylist?.isOwner !== false && (
+                    <button
+                      type="button"
+                      disabled={!isOnline || isSyncingActive}
+                      onClick={() => {
+                        onSyncPlaylist?.(activePlaylist.id, true);
+                        setPlaylistActionsOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Sync YouTube Playlist
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={visibleQueue.length === 0 && !bulkMode}
+                    onClick={() => {
+                      const next = !reorderMode;
+                      setReorderMode(next);
+                      setBulkMode(next);
+                      if (!next) setSelectedIds(new Set());
+                      setPlaylistActionsOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-obsidian-800 ${
+                      reorderMode ? 'text-amber-300' : 'text-zinc-200'
+                    }`}
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" /> {reorderMode ? 'Done Selecting / Reordering' : 'Select / Reorder'}
+                  </button>
+                  {activePlaylist?.isOwner !== false && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlaylistFormMode('rename');
+                          setPlaylistNameDraft(activePlaylist?.name || '');
+                          setPlaylistActionsOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800"
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> Rename
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleSharePlaylist?.(activePlaylist?.id);
+                          setPlaylistActionsOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-zinc-200 hover:bg-obsidian-800"
+                      >
+                        <Users className="h-3.5 w-3.5" /> {activePlaylist?.isSharedWithFriends ? 'Stop Sharing' : 'Share'}
+                      </button>
+                      {playlists.filter((playlist) => playlist.isOwner !== false).length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeletePlaylist?.(activePlaylist.id);
+                            setPlaylistActionsOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-300 hover:bg-red-500/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="hidden">
             <select
               value={activePlaylist?.id || ''}
               onChange={(e) => onSelectPlaylist?.(e.target.value)}
@@ -1543,7 +1893,7 @@ export default function QueuePanel({
           </div>
 
           {/* Filter Pill (All | Downloaded) + Sync External Files + Selective Bulk Mode Toggle */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="hidden">
             <div className="flex items-center rounded-xl border border-zinc-800 bg-obsidian-950 p-0.5 text-[11px] font-semibold">
               <button
                 type="button"
