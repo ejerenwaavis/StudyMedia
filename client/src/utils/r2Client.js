@@ -2,6 +2,10 @@ import { authFetch } from './authClient.js';
 import { getMediaFile, saveMediaFile, extractMediaInfo, deleteMediaFile } from '../storage/mediaDB.js';
 import {
   getActiveFolderHandle,
+  getPlaylistSubfolderHandle,
+  getPlaylistFolderDisplayInfo,
+  hasConfiguredDeviceFolder,
+  reconnectDeviceFolder,
   readMediaFromFolder,
   saveMediaToFolder,
 } from '../storage/folderStorage.js';
@@ -38,8 +42,11 @@ export async function uploadLocalItemToR2({ item, onProgress }) {
   const isFolderRef = String(blobId || '').startsWith('folder:');
   let record = null;
 
-  if (getActiveFolderHandle()) {
-    record = await readMediaFromFolder(item.id || blobId).catch(() => null);
+  if (getActiveFolderHandle() || hasConfiguredDeviceFolder()) {
+    record = await readMediaFromFolder(item.id || blobId, null, {
+      fileName: item.fileName || item.folderFileName,
+      title: item.title,
+    }).catch(() => null);
   }
   if ((!record || !record.blob) && !isFolderRef) {
     record = await getMediaFile(blobId).catch(() => null);
@@ -152,7 +159,7 @@ export async function getR2StreamUrl(r2Key) {
  * Download an R2 Cloud Vault lecture via Presigned GET URL straight into IndexedDB
  * so all future plays & seeks run locally with 0 R2 requests.
  */
-export async function downloadR2ItemOffline({ item, onProgress }) {
+export async function downloadR2ItemOffline({ item, playlist = null, onProgress }) {
   if (!item?.r2Key) {
     throw new Error('This item does not have a Cloud Vault key.');
   }
@@ -195,18 +202,38 @@ export async function downloadR2ItemOffline({ item, onProgress }) {
 
   let blobId = `r2-offline:${item.id}:${Date.now()}`;
   let storageBackend = 'idb';
+  let savedFileName = fileName;
+  let savedSubFolder = null;
 
-  if (getActiveFolderHandle()) {
-    try {
-      const savedFolder = await saveMediaToFolder(item.id, {
-        blob,
-        mimeType: contentType,
-      });
-      blobId = savedFolder.localBlobId;
-      storageBackend = 'folder';
-    } catch {
-      storageBackend = 'idb';
+  if (hasConfiguredDeviceFolder(playlist?.id)) {
+    let rootDir = getActiveFolderHandle();
+    if (!rootDir) {
+      const recon = await reconnectDeviceFolder().catch(() => null);
+      rootDir = recon?.permission === 'granted' ? recon.handle : null;
     }
+    const targetSubDir = await getPlaylistSubfolderHandle(rootDir, playlist || null, {
+      create: true,
+    });
+    if (!targetSubDir) {
+      throw new Error(
+        'Reconnect your Device Study Folder (1-Tap Allow) to save this lecture directly to disk.'
+      );
+    }
+    const displayInfo = getPlaylistFolderDisplayInfo(playlist || null);
+    const savedFolder = await saveMediaToFolder(
+      item.id,
+      {
+        blob,
+        title: item.title || fileName,
+        subFolder: displayInfo.pathLabel,
+        mimeType: contentType,
+      },
+      targetSubDir
+    );
+    blobId = savedFolder.localBlobId;
+    storageBackend = 'folder';
+    savedFileName = savedFolder.fileName;
+    savedSubFolder = savedFolder.subFolder;
   }
 
   if (storageBackend === 'idb') {
@@ -228,6 +255,11 @@ export async function downloadR2ItemOffline({ item, onProgress }) {
   return {
     localBlobId: blobId,
     storageBackend,
+    storageSource: storageBackend === 'folder' ? 'folder' : 'idb',
+    savedToFolder: storageBackend === 'folder',
+    fileName: savedFileName,
+    folderFileName: storageBackend === 'folder' ? savedFileName : null,
+    subFolder: savedSubFolder,
     isOfflineReady: true,
     mimeType: contentType,
     sizeBytes: blob.size,

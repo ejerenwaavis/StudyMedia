@@ -26,10 +26,19 @@ const MAX_CONCURRENT_JOBS = 1;
 const MAX_STAGED_JOBS = Number(process.env.MAX_STAGED_JOBS) || 3;
 const STAGED_TTL_MS = 60 * 60_000; // 60 minutes for unacknowledged staged files
 const WORK_DIR = path.join(__dirname, 'tmp'); // in-progress yt-dlp files (cleaned on startup)
-const STAGED_DIR = path.join(__dirname, 'staged'); // finished, atomically committed files
+const STAGED_DIR = path.join(__dirname, 'staged'); // legacy staging folder
+const RAW_CACHE_DIR = (process.env.SIDECAR_CACHE_DIR || './sidecar_cache').trim();
+const CACHE_DIR = path.isAbsolute(RAW_CACHE_DIR)
+  ? RAW_CACHE_DIR
+  : path.resolve(__dirname, RAW_CACHE_DIR);
+const CACHE_INDEX_PATH = path.join(CACHE_DIR, 'cache-index.json');
+const SIDECAR_CACHE_MAX_GB = Math.max(1, Number(process.env.SIDECAR_CACHE_MAX_GB) || 50);
+const SIDECAR_CACHE_MAX_BYTES = Math.round(SIDECAR_CACHE_MAX_GB * 1024 * 1024 * 1024);
 fs.mkdirSync(WORK_DIR, { recursive: true });
 fs.mkdirSync(STAGED_DIR, { recursive: true });
+fs.mkdirSync(CACHE_DIR, { recursive: true });
 let draining = false;
+let cacheIndex = {}; // `${videoId}_${format}_${quality}` -> cached entry metadata
 const MAX_FILESIZE = process.env.MAX_FILESIZE || '1.5G';
 const EXTRACT_TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS) || 900_000; // 15 minutes
 const DUB_TIMEOUT_MS = Number(process.env.DUB_TIMEOUT_MS) || 900_000; // 15 minutes
@@ -103,9 +112,17 @@ app.use(
       if (!origin || EFFECTIVE_ORIGINS.includes(origin)) return cb(null, true);
       return cb(new Error('CORS_BLOCKED'));
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-api-key'],
-    exposedHeaders: ['Content-Length', 'Content-Disposition', 'X-Media-Resolution', 'X-Media-Title'],
+    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'x-api-key', 'Range'],
+    exposedHeaders: [
+      'Content-Length',
+      'Content-Range',
+      'Accept-Ranges',
+      'Content-Disposition',
+      'X-Media-Resolution',
+      'X-Media-Title',
+      'X-Sidecar-Cache',
+    ],
   })
 );
 
@@ -237,8 +254,315 @@ function writeFileAtomic(filePath, contents) {
   fs.renameSync(tmp, filePath);
 }
 
-// Startup recovery: purge half-written yt-dlp temp files, keep valid completed staged files
+/**
+ * Sanitize a YouTube video title into a clean, readable cross-platform filename stem:
+ * - Strips illegal filesystem chars (/ \ : * ? " < > |) and control chars
+ * - Trims leading/trailing dots & spaces and collapses whitespace
+ * - Caps length safely at 140 chars while preserving readable title characters (&, -, (), dates)
+ */
+function sanitizeFilename(rawTitle, fallback = 'StudyMedia Lecture') {
+  const cleaned = String(rawTitle || '')
+    .replace(/\.(mp4|mp3|m4a|webm|mkv)$/i, '')
+    .replace(/[/\\:*?"<>|\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[. ]+|[. ]+$/g, '')
+    .slice(0, 140)
+    .replace(/[. ]+$/g, '');
+
+  if (!cleaned) return fallback;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(cleaned)) {
+    return `${cleaned}_lecture`;
+  }
+  return cleaned;
+}
+
+function buildContentDispositionHeader(rawTitle, ext, fallbackStem = 'StudyMedia Lecture') {
+  const safeTitle = sanitizeFilename(rawTitle, fallbackStem);
+  const cleanExt = ext === 'mp3' ? 'mp3' : 'mp4';
+  const fullUtf8Name = `${safeTitle}.${cleanExt}`;
+  const asciiFallback =
+    safeTitle
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/["\\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim() || fallbackStem;
+  const rfc5987 = encodeURIComponent(fullUtf8Name)
+    .replace(/['()]/g, escape)
+    .replace(/\*/g, '%2A');
+  return `inline; filename="${asciiFallback}.${cleanExt}"; filename*=UTF-8''${rfc5987}`;
+}
+
+function extractYouTubeVideoId(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      if (/^[a-zA-Z0-9_-]{11}$/.test(id)) return id;
+    }
+    const vParam = parsed.searchParams.get('v') || '';
+    if (/^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+
+    const pathMatch = parsed.pathname.match(/\/(?:shorts|live|embed|v)\/([a-zA-Z0-9_-]{11})/);
+    if (pathMatch) return pathMatch[1];
+  } catch {
+    // ignore URL parse error
+  }
+  const fallbackMatch = String(rawUrl).match(/(?:v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  if (fallbackMatch) return fallbackMatch[1];
+  return crypto.createHash('sha1').update(String(rawUrl)).digest('hex').slice(0, 11);
+}
+
+function makeCacheKey(videoId, format, quality) {
+  const effQual = format === 'mp3' ? 'audio' : normalizeQuality(quality);
+  return `${videoId}_${format}_${effQual}`;
+}
+
+function saveCacheIndex() {
+  try {
+    writeFileAtomic(CACHE_INDEX_PATH, JSON.stringify(cacheIndex, null, 2));
+  } catch (err) {
+    console.warn(`[Cache] Failed to write cache-index.json: ${err.message}`);
+  }
+}
+
+function getCacheStats() {
+  const entries = Object.values(cacheIndex);
+  const totalBytes = entries.reduce((sum, e) => sum + (Number(e?.fileSize) || 0), 0);
+  return {
+    entries: entries.length,
+    totalBytes,
+    maxBytes: SIDECAR_CACHE_MAX_BYTES,
+    maxGB: SIDECAR_CACHE_MAX_GB,
+    cacheDir: CACHE_DIR,
+  };
+}
+
+function enforceCacheStorageCap(protectedPaths = []) {
+  const protectedSet = new Set(protectedPaths.filter(Boolean));
+  for (const j of jobs.values()) {
+    if (j.filePath && (j.state === 'ready' || j.downloading)) {
+      protectedSet.add(j.filePath);
+    }
+  }
+
+  let totalBytes = 0;
+  const entries = [];
+  for (const [key, rec] of Object.entries(cacheIndex)) {
+    if (!rec?.filePath || !fs.existsSync(rec.filePath)) {
+      delete cacheIndex[key];
+      continue;
+    }
+    const size = Number(rec.fileSize) || 0;
+    totalBytes += size;
+    entries.push({ key, rec, size });
+  }
+
+  if (totalBytes <= SIDECAR_CACHE_MAX_BYTES) return;
+
+  // Evict oldest lastAccessedAt entries first until total size is back under SIDECAR_CACHE_MAX_GB
+  entries.sort((a, b) => (a.rec.lastAccessedAt || 0) - (b.rec.lastAccessedAt || 0));
+
+  let evicted = 0;
+  for (const item of entries) {
+    if (totalBytes <= SIDECAR_CACHE_MAX_BYTES) break;
+    if (protectedSet.has(item.rec.filePath)) continue;
+    try {
+      fs.unlinkSync(item.rec.filePath);
+    } catch {
+      // ignore unlink error
+    }
+    delete cacheIndex[item.key];
+    totalBytes = Math.max(0, totalBytes - item.size);
+    evicted += 1;
+  }
+
+  if (evicted > 0) {
+    saveCacheIndex();
+    console.log(
+      `[Cache] Evicted ${evicted} oldest cached file(s) to stay under ${SIDECAR_CACHE_MAX_GB} GB cap`
+    );
+  }
+}
+
+function loadCacheIndex() {
+  cacheIndex = {};
+  try {
+    // Clean any leftover .tmp / .part files in CACHE_DIR
+    for (const f of fs.readdirSync(CACHE_DIR)) {
+      if (f.endsWith('.tmp') || f.endsWith('.part') || f.endsWith('.ytdl')) {
+        fs.rmSync(path.join(CACHE_DIR, f), { force: true });
+      }
+    }
+    if (fs.existsSync(CACHE_INDEX_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(CACHE_INDEX_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        let pruned = false;
+        for (const [key, rec] of Object.entries(parsed)) {
+          if (!rec || !rec.filePath || !fs.existsSync(rec.filePath)) {
+            pruned = true;
+            continue;
+          }
+          const stat = fs.statSync(rec.filePath);
+          if (!stat || stat.size <= 0) {
+            pruned = true;
+            continue;
+          }
+          cacheIndex[key] = {
+            ...rec,
+            fileSize: stat.size,
+          };
+        }
+        if (pruned) saveCacheIndex();
+      }
+    }
+    enforceCacheStorageCap();
+    const stats = getCacheStats();
+    if (stats.entries > 0) {
+      console.log(
+        `[Cache] Loaded ${stats.entries} cached lecture(s) (${(
+          stats.totalBytes /
+          (1024 * 1024 * 1024)
+        ).toFixed(2)} GB / ${SIDECAR_CACHE_MAX_GB} GB) from ${CACHE_DIR}`
+      );
+    }
+  } catch (err) {
+    console.warn(`[Cache] Starting with fresh cache index (${err.message})`);
+    cacheIndex = {};
+  }
+}
+
+/**
+ * Cache-first lookup: checks (videoId, format, quality) first, with a secondary fallback on
+ * (sanitizedTitle + format). Returns the valid cached entry (updating lastAccessedAt) or null.
+ */
+function lookupCacheEntry({ videoId, format, quality, title = '' }) {
+  const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
+  const effQual = cleanFormat === 'mp3' ? 'audio' : normalizeQuality(quality);
+
+  const verifyEntry = (key, entry) => {
+    if (!entry || !entry.filePath || !fs.existsSync(entry.filePath)) {
+      if (key) delete cacheIndex[key];
+      return null;
+    }
+    try {
+      const stat = fs.statSync(entry.filePath);
+      if (!stat || stat.size <= 0) {
+        if (key) delete cacheIndex[key];
+        return null;
+      }
+      entry.fileSize = stat.size;
+      entry.lastAccessedAt = Date.now();
+      saveCacheIndex();
+      return entry;
+    } catch {
+      return null;
+    }
+  };
+
+  if (videoId) {
+    const exactKey = makeCacheKey(videoId, cleanFormat, effQual);
+    const hit = verifyEntry(exactKey, cacheIndex[exactKey]);
+    if (hit) return hit;
+
+    // For audio or if 'max' quality is already cached when 1080p/720p wasn't specified separately
+    if (cleanFormat === 'mp3') {
+      for (const [k, rec] of Object.entries(cacheIndex)) {
+        if (rec?.videoId === videoId && rec?.format === 'mp3') {
+          const audioHit = verifyEntry(k, rec);
+          if (audioHit) return audioHit;
+        }
+      }
+    }
+  }
+
+  // Secondary fallback check on sanitizedTitle + format
+  const targetSanitized = title ? sanitizeFilename(title, '') : '';
+  if (targetSanitized) {
+    const candidates = Object.entries(cacheIndex).filter(
+      ([, rec]) => rec?.format === cleanFormat && rec?.sanitizedTitle === targetSanitized
+    );
+    // Prefer exact quality match first
+    candidates.sort((a, b) => {
+      const aMatch = (a[1].quality || 'max') === effQual ? 0 : 1;
+      const bMatch = (b[1].quality || 'max') === effQual ? 0 : 1;
+      return aMatch - bMatch || (b[1].lastAccessedAt || 0) - (a[1].lastAccessedAt || 0);
+    });
+    for (const [k, rec] of candidates) {
+      const titleHit = verifyEntry(k, rec);
+      if (titleHit) return titleHit;
+    }
+  }
+
+  return null;
+}
+
+function moveFileSyncCrossDevice(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch {
+    fs.copyFileSync(src, dest);
+    fs.unlinkSync(src);
+  }
+}
+
+function storeInSidecarCache({
+  videoId,
+  title,
+  format,
+  quality,
+  resolution,
+  sourceFilePath,
+  fileSize,
+  subtitles = [],
+}) {
+  const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
+  const effQual = cleanFormat === 'mp3' ? 'audio' : normalizeQuality(quality);
+  const key = makeCacheKey(videoId, cleanFormat, effQual);
+  const sanitizedTitle = sanitizeFilename(title, videoId || 'StudyMedia Lecture');
+  const existing = cacheIndex[key];
+
+  let targetFileName = `${sanitizedTitle}.${cleanFormat}`;
+  let targetPath = path.join(CACHE_DIR, targetFileName);
+
+  // Avoid overwriting a different video/quality that shares the exact same sanitized title
+  const conflictingOwner = Object.entries(cacheIndex).find(
+    ([otherKey, rec]) => otherKey !== key && rec?.filePath === targetPath
+  );
+  if (conflictingOwner || (fs.existsSync(targetPath) && existing?.filePath !== targetPath)) {
+    const suffix = cleanFormat === 'mp3' ? `[${videoId}]` : `[${videoId}-${effQual}]`;
+    targetFileName = `${sanitizedTitle.slice(0, 120)} ${suffix}.${cleanFormat}`;
+    targetPath = path.join(CACHE_DIR, targetFileName);
+  }
+
+  moveFileSyncCrossDevice(sourceFilePath, targetPath);
+
+  const now = Date.now();
+  const entry = {
+    videoId,
+    title: title || sanitizedTitle,
+    sanitizedTitle,
+    format: cleanFormat,
+    quality: effQual,
+    resolution: resolution || null,
+    filePath: targetPath,
+    fileSize,
+    subtitles: Array.isArray(subtitles) ? subtitles : [],
+    createdAt: existing?.createdAt || now,
+    lastAccessedAt: now,
+  };
+
+  cacheIndex[key] = entry;
+  saveCacheIndex();
+  enforceCacheStorageCap([targetPath]);
+  return entry;
+}
+
+// Startup recovery: purge half-written yt-dlp temp files and load persistent SSD cache index
 function recoverStorageOnStartup() {
+  loadCacheIndex();
   try {
     for (const f of fs.readdirSync(WORK_DIR)) {
       fs.rmSync(path.join(WORK_DIR, f), { force: true, recursive: true });
@@ -474,19 +798,20 @@ function buildYtDlpArgs(
   format,
   quality,
   outTemplate,
-  includeSubtitles = true,
+  includeSubtitles = false,
   titleFile = '',
-  primarySubLangOnly = false,
-  primarySubLang = 'en'
+  dubLanguage = ''
 ) {
   const isAudio = format === 'mp3';
   const safeQuality = normalizeQuality(quality);
 
+  // Single-language default: --no-audio-multistreams ensures we NEVER pull multiple dubbed audio streams
   const baseArgs = [
     '--newline',
     '--progress',
     '--no-playlist',
     '--no-exec',
+    '--no-audio-multistreams',
     '--restrict-filenames',
     '--max-filesize',
     MAX_FILESIZE,
@@ -509,24 +834,23 @@ function buildYtDlpArgs(
     ];
   }
 
-  // Separate best video + native AAC (m4a) audio merged cleanly via ffmpeg for universal playback
-  // (avoids silent Opus-in-MP4 on Android/Safari and guarantees crisp HD video + audio)
+  // Single primary/original audio stream + best video merged cleanly via ffmpeg
+  // (prefers original non-dubbed audio track when YouTube offers multiple dubbed tracks, with zero extra probes)
   const formatSelector =
     safeQuality === '720p'
-      ? 'bv*[height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'
+      ? 'bv*[height<=720]+ba[format_note*=original][ext=m4a]/bv*[height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'
       : safeQuality === '1080p'
-      ? 'bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]'
-      : 'bv*+ba[ext=m4a]/bv*+ba/b';
+      ? 'bv*[height<=1080]+ba[format_note*=original][ext=m4a]/bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]'
+      : 'bv*+ba[format_note*=original][ext=m4a]/bv*+ba[ext=m4a]/bv*+ba/b';
 
-  const basePrimary =
-    String(primarySubLang || 'en')
+  // Only fetch secondary language tracks when explicitly requested via includeDubs / dubLanguage
+  const cleanDubLang =
+    String(dubLanguage || '')
       .toLowerCase()
       .trim()
       .split('-')[0]
       .replace(/[^a-z]/g, '') || 'en';
-  const subLangPattern = primarySubLangOnly
-    ? `${basePrimary},${basePrimary}-orig`
-    : 'en,en-US,en-GB,en-orig,es,es-419,es-ES,es-orig';
+  const subLangPattern = `${cleanDubLang},${cleanDubLang}-orig`;
 
   const subtitleArgs = includeSubtitles
     ? [
@@ -662,16 +986,75 @@ function attachLineReader(stream, onLine) {
   });
 }
 
+function createCacheHitJob(cached, { url }) {
+  const jobId = crypto.randomBytes(8).toString('hex');
+  const now = Date.now();
+  const job = {
+    id: jobId,
+    url,
+    videoId: cached.videoId,
+    format: cached.format,
+    quality: cached.quality,
+    isAudio: cached.format === 'mp3',
+    title: cached.title || cached.sanitizedTitle,
+    sanitizedTitle: cached.sanitizedTitle,
+    state: 'ready',
+    cacheHit: true,
+    isCached: true,
+    percent: 100,
+    phase: 'Ready (SSD Cache Hit)',
+    speed: null,
+    eta: null,
+    error: null,
+    rateLimited: false,
+    hintError: null,
+    filePath: cached.filePath,
+    fileSize: cached.fileSize,
+    resolution: cached.resolution || null,
+    subtitles: Array.isArray(cached.subtitles) ? cached.subtitles : [],
+    streamCount: 0,
+    stderrLines: [],
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+    proc: null,
+    killTimer: null,
+    jobReleased: true,
+    downloading: false,
+  };
+  jobs.set(jobId, job);
+  console.log(
+    `[Job ${jobId}] SSD CACHE HIT (${(cached.fileSize / (1024 * 1024)).toFixed(1)} MB, 0 YouTube requests) -> ${path.basename(
+      cached.filePath
+    )}`
+  );
+  return job;
+}
+
 function startExtractionJob({
   url,
+  titleHint = '',
   format,
   quality = 'max',
-  primarySubLangOnly = false,
-  primarySubLang = 'en',
+  includeDubs = false,
+  dubLanguage = '',
 }) {
   const isAudio = format === 'mp3';
   const ext = isAudio ? 'mp3' : 'mp4';
   const safeQuality = normalizeQuality(quality);
+  const videoId = extractYouTubeVideoId(url);
+
+  // Cache-First Lookup: serve directly from persistent PC SSD cache with ZERO YouTube requests!
+  const cached = lookupCacheEntry({
+    videoId,
+    format: ext,
+    quality: safeQuality,
+    title: titleHint,
+  });
+  if (cached) {
+    return createCacheHitJob(cached, { url });
+  }
+
   const jobId = crypto.randomBytes(8).toString('hex');
   const outTemplate = path.join(WORK_DIR, `studymedia-${jobId}.%(ext)s`);
   const titleFilePath = path.join(WORK_DIR, `studymedia-${jobId}.title.txt`);
@@ -679,11 +1062,15 @@ function startExtractionJob({
   const job = {
     id: jobId,
     url,
+    videoId,
     format: ext,
     quality: safeQuality,
     isAudio,
-    title: null,
+    title: titleHint ? String(titleHint).trim() : null,
+    sanitizedTitle: null,
     state: 'queued', // 'queued' | 'downloading' | 'merging' | 'ready' | 'error' | 'cancelled'
+    cacheHit: false,
+    isCached: false,
     percent: 0,
     phase: 'Starting yt-dlp...',
     speed: null,
@@ -735,16 +1122,11 @@ function startExtractionJob({
       outTemplate,
       includeSubtitles,
       titleFilePath,
-      Boolean(primarySubLangOnly),
-      primarySubLang
+      dubLanguage
     );
     console.log(
       `[Job ${jobId}] Starting ${ext.toUpperCase()} (${isAudio ? 'audio-0' : safeQuality}${
-        includeSubtitles && !isAudio
-          ? primarySubLangOnly
-            ? `, primary-sub:${primarySubLang}`
-            : ', subs'
-          : ', no-subs'
+        includeSubtitles && !isAudio ? `, on-demand-lang:${dubLanguage || 'en'}` : ', single-lang-default'
       }) extraction: ${url}`
     );
 
@@ -864,44 +1246,37 @@ function startExtractionJob({
         // ignore title read failure
       }
 
-      // Atomic commit: rename finished media from tmp/ into staged/ and persist a metadata manifest
-      // so it survives a sidecar restart until the client acknowledges download completion.
-      let stagedPath = foundFile;
+      const finalTitle = extractedTitle || job.title || videoId || `Lecture ${jobId}`;
+
+      // Persist completed download into the local SSD cache library (`SIDECAR_CACHE_DIR` + `cache-index.json`)
+      // so future requests serve directly from disk with zero YouTube requests!
+      let finalPath = foundFile;
+      let sanitizedTitle = sanitizeFilename(finalTitle, videoId || `Lecture ${jobId}`);
       try {
-        const stagedName = path.basename(foundFile);
-        stagedPath = path.join(STAGED_DIR, stagedName);
-        fs.renameSync(foundFile, stagedPath);
-        writeFileAtomic(
-          path.join(STAGED_DIR, `studymedia-${jobId}.meta.json`),
-          JSON.stringify({
-            jobId,
-            url,
-            format: ext,
-            quality: safeQuality,
-            title: extractedTitle,
-            fileName: stagedName,
-            fileSize,
-            resolution: mediaProbe.resolution,
-            subtitles: extractedSubtitles,
-            completedAt: Date.now(),
-          })
-        );
-        // Clean up temporary .vtt / .title.txt files from tmp/ now that metadata is safely committed in staged/
-        fs.readdir(WORK_DIR, (err, files) => {
-          if (err || !Array.isArray(files)) return;
-          const prefix = `studymedia-${jobId}`;
-          for (const f of files) {
-            if (f.startsWith(prefix)) fs.unlink(path.join(WORK_DIR, f), () => {});
-          }
+        const cachedEntry = storeInSidecarCache({
+          videoId,
+          title: finalTitle,
+          format: ext,
+          quality: safeQuality,
+          resolution: mediaProbe.resolution,
+          sourceFilePath: foundFile,
+          fileSize,
+          subtitles: extractedSubtitles,
         });
-      } catch (stageErr) {
-        console.warn(`[Job ${jobId}] Staging move failed, serving from tmp: ${stageErr.message}`);
-        stagedPath = foundFile;
+        finalPath = cachedEntry.filePath;
+        sanitizedTitle = cachedEntry.sanitizedTitle;
+        job.isCached = true;
+        // Clean up temporary .vtt / .title.txt files from WORK_DIR
+        cleanupJobFiles(jobId);
+      } catch (cacheErr) {
+        console.warn(`[Job ${jobId}] SSD cache commit failed, serving from tmp: ${cacheErr.message}`);
+        finalPath = foundFile;
       }
 
-      job.filePath = stagedPath;
+      job.filePath = finalPath;
       job.fileSize = fileSize;
-      job.title = extractedTitle;
+      job.title = finalTitle;
+      job.sanitizedTitle = sanitizedTitle;
       job.resolution = mediaProbe.resolution;
       job.videoWidth = mediaProbe.width;
       job.videoHeight = mediaProbe.height;
@@ -914,16 +1289,16 @@ function startExtractionJob({
       job.completedAt = Date.now();
       job.updatedAt = Date.now();
       console.log(
-        `[Job ${jobId}] Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB${
+        `[Job ${jobId}] Cached & Ready (${(fileSize / (1024 * 1024)).toFixed(1)} MB${
           mediaProbe.resolution ? `, ${mediaProbe.resolution}` : ''
-        }, ${extractedSubtitles.length} caption track${
-          extractedSubtitles.length === 1 ? '' : 's'
-        }) -> ${path.basename(foundFile)}`
+        }) -> ${path.basename(finalPath)}`
       );
     });
   };
 
-  launchAttempt(!isAudio);
+  // Single-language default: never probe multi-language/dub tracks unless explicitly requested
+  const wantExplicitLanguagePass = Boolean(!isAudio && (includeDubs || dubLanguage));
+  launchAttempt(wantExplicitLanguagePass);
 
   return job;
 }
@@ -1149,11 +1524,15 @@ setInterval(() => {
 
 // Tier 1 Health Check (fast response for StudyMedia's 1.5s ping)
 app.get('/health', requireApiKey, (req, res) => {
+  const cacheStats = getCacheStats();
   res.json({
     ok: true,
     draining,
     stagedJobs: countStagedJobs(),
     maxStagedJobs: MAX_STAGED_JOBS,
+    cacheEntries: cacheStats.entries,
+    cacheBytes: cacheStats.totalBytes,
+    cacheMaxGB: cacheStats.maxGB,
     status: 'ok',
     service: 'studymedia-sidecar',
     asyncJobs: true,
@@ -1166,7 +1545,7 @@ app.get('/health', requireApiKey, (req, res) => {
   });
 });
 
-// Step 1: Start an async yt-dlp extraction job (returns HTTP 202 + { jobId } immediately)
+// Step 1: Start an async extraction job — checks local SSD cache FIRST (0 YouTube requests on hit!)
 app.post('/extract/start', requireApiKey, (req, res) => {
   if (draining) {
     return res.status(503).json({
@@ -1176,9 +1555,16 @@ app.post('/extract/start', requireApiKey, (req, res) => {
     });
   }
 
-  const ip = getClientIp(req);
-  if (!checkExtractRateLimit(ip)) {
-    return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
+  const {
+    url,
+    title = '',
+    format = 'mp4',
+    quality = 'max',
+    includeDubs = false,
+    dubLanguage = '',
+  } = req.body || {};
+  if (!isValidYouTubeUrl(url)) {
+    return res.status(400).json({ error: 'Invalid YouTube URL' });
   }
 
   if (countStagedJobs() >= MAX_STAGED_JOBS) {
@@ -1189,39 +1575,62 @@ app.post('/extract/start', requireApiKey, (req, res) => {
     });
   }
 
+  const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
+  const cleanQuality = normalizeQuality(quality);
+  const videoId = extractYouTubeVideoId(url);
+
+  // Cache-first check before touching rate limiters or activeJobs!
+  const cachedHit = lookupCacheEntry({
+    videoId,
+    format: cleanFormat,
+    quality: cleanQuality,
+    title,
+  });
+  if (cachedHit) {
+    const hitJob = createCacheHitJob(cachedHit, { url });
+    res.setHeader('X-Sidecar-Cache', 'HIT');
+    return res.status(202).json({
+      jobId: hitJob.id,
+      state: hitJob.state,
+      percent: hitJob.percent,
+      phase: hitJob.phase,
+      quality: hitJob.quality,
+      cacheHit: true,
+      title: hitJob.title,
+      sanitizedTitle: hitJob.sanitizedTitle,
+    });
+  }
+
+  const ip = getClientIp(req);
+  if (!checkExtractRateLimit(ip)) {
+    return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
+  }
+
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
     return res
       .status(503)
       .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
   }
 
-  const {
-    url,
-    format = 'mp4',
-    quality = 'max',
-    primarySubLangOnly = false,
-    primarySubLang = 'en',
-  } = req.body || {};
-  if (!isValidYouTubeUrl(url)) {
-    return res.status(400).json({ error: 'Invalid YouTube URL' });
-  }
-
-  const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
-  const cleanQuality = normalizeQuality(quality);
   const job = startExtractionJob({
     url,
+    titleHint: String(title || ''),
     format: cleanFormat,
     quality: cleanQuality,
-    primarySubLangOnly: Boolean(primarySubLangOnly),
-    primarySubLang: String(primarySubLang || 'en'),
+    includeDubs: Boolean(includeDubs),
+    dubLanguage: String(dubLanguage || ''),
   });
 
+  res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
   return res.status(202).json({
     jobId: job.id,
     state: job.state,
     percent: job.percent,
     phase: job.phase,
     quality: job.quality,
+    cacheHit: Boolean(job.cacheHit),
+    title: job.title || null,
+    sanitizedTitle: job.sanitizedTitle || null,
   });
 });
 
@@ -1232,6 +1641,7 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     return res.status(404).json({ error: 'Extraction job not found or expired' });
   }
 
+  res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
   return res.json({
     jobId: job.id,
     state: job.state,
@@ -1241,11 +1651,13 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
     eta: job.eta,
     error: job.error,
     rateLimited: Boolean(job.rateLimited),
+    cacheHit: Boolean(job.cacheHit),
     fileSize: job.fileSize,
     format: job.format,
     quality: job.quality,
     resolution: job.resolution || null,
     title: job.title || null,
+    sanitizedTitle: job.sanitizedTitle || (job.title ? sanitizeFilename(job.title) : null),
     subtitles:
       job.state === 'ready'
         ? (job.subtitles || []).map(({ lang, label }) => ({ lang, label }))
@@ -1271,7 +1683,81 @@ app.get('/extract/subtitles/:jobId', requireApiKey, (req, res) => {
   });
 });
 
-// Step 3: Stream finished file with Content-Type + Content-Length, then clean up
+function streamMediaWithRangeSupport(req, res, job, onDone) {
+  let stat;
+  try {
+    stat = fs.statSync(job.filePath);
+  } catch {
+    onDone?.();
+    if (!res.headersSent) {
+      res.status(404).json({ error: 'Media file missing on disk' });
+    }
+    return;
+  }
+
+  const totalSize = stat.size;
+  res.setHeader('Content-Type', job.isAudio ? 'audio/mpeg' : 'video/mp4');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
+  if (job.resolution) {
+    res.setHeader('X-Media-Resolution', job.resolution);
+  }
+  if (job.title) {
+    res.setHeader('X-Media-Title', encodeURIComponent(job.title));
+  }
+  res.setHeader(
+    'Content-Disposition',
+    buildContentDispositionHeader(
+      job.title || job.sanitizedTitle,
+      job.format,
+      job.videoId || `Lecture ${job.id}`
+    )
+  );
+
+  const rangeHeader = req.headers.range;
+  let streamOpts = undefined;
+
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const parts = rangeHeader.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : totalSize - 1;
+
+    if (
+      Number.isNaN(start) ||
+      Number.isNaN(end) ||
+      start < 0 ||
+      end >= totalSize ||
+      start > end
+    ) {
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${totalSize}`);
+      onDone?.();
+      res.end();
+      return;
+    }
+
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunkSize));
+    streamOpts = { start, end };
+  } else {
+    res.status(200);
+    res.setHeader('Content-Length', String(totalSize));
+  }
+
+  const stream = fs.createReadStream(job.filePath, streamOpts);
+  stream.on('error', (err) => {
+    console.error(`[Job ${job.id}] Stream error:`, err.message);
+    onDone?.();
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream extracted file' });
+  });
+  res.on('finish', () => onDone?.());
+  res.on('close', () => onDone?.());
+  stream.pipe(res);
+}
+
+// Step 3: Stream finished file with sanitized YouTube title, X-Sidecar-Cache, and HTTP Range support
 app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
   const jobId = req.params.jobId;
   const job = jobs.get(jobId);
@@ -1284,55 +1770,26 @@ app.get('/extract/download/:jobId', requireApiKey, (req, res) => {
     });
   }
 
-  // Default: keep staged file in sidecar/staged/ until client confirms atomic save via DELETE /extract/ack/:jobId
-  // (or 60-min TTL). Pass ?keep=0 only for legacy single-shot callers.
-  const keepStaged = req.query.keep !== '0';
+  const keepJobAlive = req.query.keep !== '0';
   job.downloading = true;
   let cleaned = false;
-  const cleanup = () => {
+  const onDone = () => {
     if (cleaned) return;
     cleaned = true;
     job.downloading = false;
-    if (keepStaged) {
+    if (keepJobAlive) {
       job.completedAt = Date.now();
       return;
     }
+    // Clean only transient temp files; cached file in CACHE_DIR is retained!
     cleanupJobFiles(jobId);
     jobs.delete(jobId);
   };
 
-  res.setHeader('Content-Type', job.isAudio ? 'audio/mpeg' : 'video/mp4');
-  if (job.fileSize > 0) {
-    res.setHeader('Content-Length', String(job.fileSize));
-  }
-  if (job.resolution) {
-    res.setHeader('X-Media-Resolution', job.resolution);
-  }
-  if (job.title) {
-    res.setHeader('X-Media-Title', encodeURIComponent(job.title));
-  }
-  const safeDownloadName = (job.title || `lecture-${jobId}`)
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 120) || `lecture-${jobId}`;
-  res.setHeader(
-    'Content-Disposition',
-    `inline; filename="${safeDownloadName.replace(/"/g, '')}.${job.format}"`
-  );
-
-  const stream = fs.createReadStream(job.filePath);
-  stream.on('error', (err) => {
-    console.error(`[Job ${jobId}] Stream error:`, err.message);
-    cleanup();
-    if (!res.headersSent) res.status(500).json({ error: 'Failed to stream extracted file' });
-  });
-  res.on('finish', cleanup);
-  res.on('close', cleanup);
-  stream.pipe(res);
+  streamMediaWithRangeSupport(req, res, job, onDone);
 });
 
-// Client confirms the file was safely written to the device -> free PC staging disk space
+// Client confirms the file was safely written to the device -> release job slot while retaining SSD cache!
 app.delete('/extract/ack/:jobId', requireApiKey, (req, res) => {
   const jobId = req.params.jobId;
   const job = jobs.get(jobId);
@@ -1340,6 +1797,7 @@ app.delete('/extract/ack/:jobId', requireApiKey, (req, res) => {
     clearTimeout(job.killTimer);
     jobs.delete(jobId);
   }
+  // Only cleans WORK_DIR/STAGED_DIR temp files — cached media in SIDECAR_CACHE_DIR stays cached!
   cleanupJobFiles(jobId);
   return res.json({ ok: true, alreadyGone: !job });
 });
@@ -1393,21 +1851,34 @@ app.post('/extract/cancel/:jobId', requireApiKey, (req, res) => {
 
 // Legacy blocking fallback POST /extract (fixed res.on('close') guard instead of req.on('close'))
 app.post('/extract', requireApiKey, (req, res) => {
-  const ip = getClientIp(req);
-  if (!checkExtractRateLimit(ip)) {
-    return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
-  }
-  if (activeJobs >= MAX_CONCURRENT_JOBS) {
-    return res
-      .status(503)
-      .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
-  }
-  const { url, format = 'mp4' } = req.body || {};
+  const { url, title = '', format = 'mp4', quality = 'max' } = req.body || {};
   if (!isValidYouTubeUrl(url)) {
     return res.status(400).json({ error: 'Invalid YouTube URL' });
   }
 
-  const job = startExtractionJob({ url, format: format === 'mp3' ? 'mp3' : 'mp4' });
+  const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
+  const cleanQuality = normalizeQuality(quality);
+  const cachedHit = lookupCacheEntry({
+    videoId: extractYouTubeVideoId(url),
+    format: cleanFormat,
+    quality: cleanQuality,
+    title,
+  });
+  if (!cachedHit) {
+    const ip = getClientIp(req);
+    if (!checkExtractRateLimit(ip)) {
+      return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
+    }
+    if (activeJobs >= MAX_CONCURRENT_JOBS) {
+      return res
+        .status(503)
+        .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
+    }
+  }
+
+  const job = cachedHit
+    ? createCacheHitJob(cachedHit, { url })
+    : startExtractionJob({ url, titleHint: String(title || ''), format: cleanFormat, quality: cleanQuality });
   let done = false;
 
   const pollTimer = setInterval(() => {
@@ -1433,17 +1904,7 @@ app.post('/extract', requireApiKey, (req, res) => {
         cleanupJobFiles(job.id);
         jobs.delete(job.id);
       };
-      res.setHeader('Content-Type', job.isAudio ? 'audio/mpeg' : 'video/mp4');
-      if (job.fileSize > 0) res.setHeader('Content-Length', String(job.fileSize));
-      res.setHeader('Content-Disposition', `inline; filename="lecture-${job.id}.${job.format}"`);
-      const stream = fs.createReadStream(job.filePath);
-      stream.on('error', () => {
-        cleanup();
-        if (!res.headersSent) res.status(500).end();
-      });
-      res.on('finish', cleanup);
-      res.on('close', cleanup);
-      stream.pipe(res);
+      streamMediaWithRangeSupport(req, res, job, cleanup);
     }
   }, 500);
 
@@ -1466,7 +1927,7 @@ app.post('/extract', requireApiKey, (req, res) => {
 });
 
 // --- Phase 3: Async Kokoro-82M AI Dubbing Endpoints ---
-app.post('/dub/start', requireApiKey, (req, res) => {
+app.post('/dub/start', requireApiKey, async (req, res) => {
   if (activeDubJobs >= 1) {
     return res
       .status(503)
@@ -1478,16 +1939,39 @@ app.post('/dub/start', requireApiKey, (req, res) => {
       .json({ error: 'Kokoro-82M model files or dub_worker.py not found on Home Sidecar.' });
   }
 
-  const { vtt, sourceLang = 'en', targetLang = 'es', voice = '', totalDurationSec = 0 } =
-    req.body || {};
+  const {
+    vtt: rawVtt = '',
+    url = '',
+    sourceLang: rawSourceLang = 'en',
+    targetLang = 'es',
+    voice = '',
+    totalDurationSec = 0,
+  } = req.body || {};
 
-  if (!vtt || typeof vtt !== 'string' || !vtt.trim()) {
-    return res.status(400).json({ error: 'Missing WebVTT captions (vtt) for AI dubbing.' });
+  let resolvedVtt = typeof rawVtt === 'string' ? rawVtt.trim() : '';
+  let resolvedSourceLang = rawSourceLang;
+
+  // Explicit on-demand dub request: if video was downloaded with single-language default (no VTT pre-fetched),
+  // fetch captions ONLY now on explicit user dub request!
+  if (!resolvedVtt && url && isValidYouTubeUrl(url)) {
+    const tempFetchId = crypto.randomBytes(6).toString('hex');
+    const fetched = await fetchSubtitlesForQueuedUrl(url, targetLang, tempFetchId);
+    if (fetched?.vtt) {
+      resolvedVtt = fetched.vtt;
+      resolvedSourceLang = fetched.sourceLang || resolvedSourceLang;
+    }
+  }
+
+  if (!resolvedVtt) {
+    return res.status(400).json({
+      error:
+        'No captions (WebVTT) available for this lecture to synthesize an AI dub.',
+    });
   }
 
   const job = startDubbingJob({
-    vtt,
-    sourceLang,
+    vtt: resolvedVtt,
+    sourceLang: resolvedSourceLang,
     targetLang,
     voice,
     totalDurationSec: Number(totalDurationSec) || 0,

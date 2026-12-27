@@ -83,9 +83,13 @@ import {
   reconnectDeviceFolder,
   unlinkDeviceFolder,
   getActiveFolderHandle,
+  hasConfiguredDeviceFolder,
+  needsDeviceFolderReconnect,
+  getPlaylistFolderDisplayInfo,
   getPlaylistSubfolderHandle,
   pickPlaylistCustomFolder,
   resetPlaylistCustomFolder,
+  sanitizeFilename,
   sanitizePlaylistFolderName,
   registerBoundItemLocation,
   saveMediaToFolder,
@@ -293,21 +297,40 @@ function mergeServerPlaylists(localPlaylists, serverPlaylists, deletedIdsInput =
   const mergeItemPair = (primaryItem, secondaryItem) => {
     if (!secondaryItem) return primaryItem;
     const localCopy = localItemById.get(primaryItem.id) || secondaryItem;
-    const hasLocalOffline = Boolean(localCopy?.isOfflineReady && localCopy?.localBlobId);
+    const isFolderLocal =
+      localCopy?.storageSource === 'folder' ||
+      localCopy?.storageBackend === 'folder' ||
+      localCopy?.savedToFolder === true ||
+      String(localCopy?.localBlobId || '').startsWith('folder:');
+    const hasLocalOffline = Boolean(
+      localCopy?.isOfflineReady && (localCopy?.localBlobId || isFolderLocal)
+    );
     const resolvedR2Key = primaryItem.r2Key || secondaryItem.r2Key || null;
     const primaryNewer = (primaryItem.updatedAt || 0) >= (secondaryItem.updatedAt || 0);
     const base = primaryNewer ? primaryItem : secondaryItem;
     const other = primaryNewer ? secondaryItem : primaryItem;
+    const resolvedStorageBackend = hasLocalOffline
+      ? isFolderLocal
+        ? 'folder'
+        : localCopy.storageBackend || 'idb'
+      : null;
 
     return {
       ...other,
       ...base,
       r2Key: resolvedR2Key,
-      localBlobId: hasLocalOffline ? localCopy.localBlobId : null,
-      storageBackend: hasLocalOffline
-        ? localCopy.storageBackend ||
-          (String(localCopy.localBlobId || '').startsWith('folder:') ? 'folder' : 'idb')
+      localBlobId: hasLocalOffline
+        ? localCopy.localBlobId || (isFolderLocal ? `folder:${toSafeFileStem(primaryItem.id)}` : null)
         : null,
+      storageBackend: resolvedStorageBackend,
+      storageSource: resolvedStorageBackend,
+      savedToFolder: Boolean(hasLocalOffline && isFolderLocal),
+      fileName: hasLocalOffline ? localCopy.fileName || localCopy.folderFileName || null : null,
+      folderFileName: hasLocalOffline ? localCopy.folderFileName || localCopy.fileName || null : null,
+      subFolder: hasLocalOffline ? localCopy.subFolder || null : null,
+      exportedToFiles: Boolean(
+        localCopy?.exportedToFiles || base.exportedToFiles || other.exportedToFiles
+      ),
       isOfflineReady: hasLocalOffline,
       sourceType: hasLocalOffline
         ? 'local'
@@ -841,14 +864,30 @@ export default function App() {
 
           const claimedFileNames = new Set();
           const boundInThisPlaylistIds = new Set();
+          const plFolderLabel = getPlaylistFolderDisplayInfo(pl, rootDir?.name || '').pathLabel;
 
-          // Pass 1: Deterministic {videoId}.{ext} match (playlist subfolder preferred over legacy root)
-          // + re-hydration of previously fuzzy-bound external filenames (`item.folderFileName`)
+          // Pass 1: Deterministic {videoId}.{ext} OR exact <Sanitized YouTube Title>.{ext} match
+          // (playlist subfolder preferred over legacy root) + re-hydration of previously bound filenames
           for (const item of pl.items) {
             if (!item || String(item.id).startsWith('playlist:')) continue;
             const stem = toSafeFileStem(item.id || item.videoId);
-            const subEntry = subInventory.get(stem);
-            const rootEntry = rootInventory.get(stem);
+            const titleStem = item.title ? sanitizeFilename(item.title, '') : '';
+            const subIdEntry = subInventory.get(stem);
+            const subTitleEntry =
+              titleStem && titleStem !== stem ? subInventory.get(titleStem) : null;
+            const subEntry = subIdEntry?.hasMedia
+              ? subIdEntry
+              : subTitleEntry?.hasMedia
+              ? subTitleEntry
+              : subIdEntry || subTitleEntry || null;
+            const rootIdEntry = rootInventory.get(stem);
+            const rootTitleEntry =
+              titleStem && titleStem !== stem ? rootInventory.get(titleStem) : null;
+            const rootEntry = rootIdEntry?.hasMedia
+              ? rootIdEntry
+              : rootTitleEntry?.hasMedia
+              ? rootTitleEntry
+              : rootIdEntry || rootTitleEntry || null;
             const chosenEntry = subEntry?.hasMedia
               ? subEntry
               : rootEntry?.hasMedia
@@ -877,6 +916,8 @@ export default function App() {
                 if (
                   !item.isOfflineReady ||
                   item.localBlobId !== targetBlobId ||
+                  !item.savedToFolder ||
+                  item.fileName !== chosenEntry.fileName ||
                   nextDubs !== item.dubs
                 ) {
                   if (!item.isOfflineReady || item.localBlobId !== targetBlobId) {
@@ -887,7 +928,10 @@ export default function App() {
                     localBlobId: targetBlobId,
                     storageBackend: 'folder',
                     storageSource: 'folder',
+                    savedToFolder: true,
+                    fileName: chosenEntry.fileName,
                     folderFileName: chosenEntry.fileName,
+                    subFolder: plFolderLabel,
                     isOfflineReady: true,
                     mimeType: chosenEntry.mimeType || item.mimeType || 'video/mp4',
                     sizeBytes: chosenEntry.sizeBytes || item.sizeBytes || null,
@@ -903,9 +947,10 @@ export default function App() {
               }
             }
 
-            // Re-verify any previously fuzzy-bound external filename in this playlist's subfolder
-            if (subDir && item.folderFileName) {
-              const existingExtFile = subMediaFiles.find((f) => f.name === item.folderFileName);
+            // Re-verify any previously bound filename (`fileName` or `folderFileName`) in this playlist's subfolder
+            const rememberedFileName = item.fileName || item.folderFileName;
+            if (subDir && rememberedFileName) {
+              const existingExtFile = subMediaFiles.find((f) => f.name === rememberedFileName);
               if (existingExtFile) {
                 claimedFileNames.add(existingExtFile.name);
                 boundInThisPlaylistIds.add(item.id);
@@ -920,14 +965,21 @@ export default function App() {
                   isExternalFile: true,
                 });
                 const targetBlobId = `folder:${stem}`;
-                if (!item.isOfflineReady || item.localBlobId !== targetBlobId) {
+                if (
+                  !item.isOfflineReady ||
+                  item.localBlobId !== targetBlobId ||
+                  !item.savedToFolder
+                ) {
                   totalNewBindings += 1;
                   itemPatchById.set(item.id, {
                     sourceType: 'local',
                     localBlobId: targetBlobId,
                     storageBackend: 'folder',
                     storageSource: 'folder',
+                    savedToFolder: true,
+                    fileName: existingExtFile.name,
                     folderFileName: existingExtFile.name,
+                    subFolder: plFolderLabel,
                     isOfflineReady: true,
                     mimeType: existingExtFile.mimeType || item.mimeType || 'video/mp4',
                     sizeBytes: existingExtFile.sizeBytes || item.sizeBytes || null,
@@ -975,7 +1027,10 @@ export default function App() {
                   localBlobId: targetBlobId,
                   storageBackend: 'folder',
                   storageSource: 'folder',
+                  savedToFolder: true,
+                  fileName: file.name,
                   folderFileName: file.name,
+                  subFolder: plFolderLabel,
                   isOfflineReady: true,
                   mimeType: file.mimeType || item.mimeType || 'video/mp4',
                   sizeBytes: file.sizeBytes || item.sizeBytes || null,
@@ -1197,6 +1252,11 @@ export default function App() {
       if (!nearMatch?.itemId || !nearMatch?.fileHandle || !nearMatch?.dirHandle) return;
       const stem = toSafeFileStem(nearMatch.itemId);
       const targetBlobId = `folder:${stem}`;
+      const ownerPl = playlistsRef.current.find((p) => p.id === playlistId);
+      const plFolderLabel = getPlaylistFolderDisplayInfo(
+        ownerPl,
+        folderStatus?.folderName || ''
+      ).pathLabel;
       registerBoundItemLocation(nearMatch.itemId, {
         dirHandle: nearMatch.dirHandle,
         fileHandle: nearMatch.fileHandle,
@@ -1213,7 +1273,10 @@ export default function App() {
         localBlobId: targetBlobId,
         storageBackend: 'folder',
         storageSource: 'folder',
+        savedToFolder: true,
+        fileName: nearMatch.fileName,
         folderFileName: nearMatch.fileName,
+        subFolder: plFolderLabel,
         isOfflineReady: true,
         mimeType: nearMatch.mimeType || existing.mimeType || 'video/mp4',
         sizeBytes: nearMatch.sizeBytes || existing.sizeBytes || null,
@@ -1232,7 +1295,7 @@ export default function App() {
       });
       showNotice(`Bound "${nearMatch.fileName}" for offline playback!`, 'success');
     },
-    [updateItemAcrossAll, showNotice]
+    [folderStatus?.folderName, updateItemAcrossAll, showNotice]
   );
 
   const handleDismissNearMatches = useCallback((playlistId) => {
@@ -1281,6 +1344,9 @@ export default function App() {
       });
       if (status.permission === 'granted' && status.handle) {
         const bound = await bindFolderFilesToPlaylists(status.handle);
+        if (playlistDownloaderRef.current?.hasPausedOrPendingItems?.()) {
+          playlistDownloaderRef.current.resumeQueue();
+        }
         showNotice(
           bound > 0
             ? `Reconnected "${status.folderName}" (${bound} offline lecture${
@@ -1762,137 +1828,33 @@ export default function App() {
     }
   }, [playableTrackList, currentTrackIndex, syncSettingsToServer]);
 
-  // --- Smart Storage-Safe Cleanup & Cap Enforcement ---
-  const stripLocalBlobKeepItem = useCallback(
-    async (item) => {
-      if (!item || !item.isOfflineReady || !item.localBlobId || item.pinnedOffline) return false;
-      const blobId = item.localBlobId;
-      if (String(blobId).startsWith('folder:')) {
-        await deleteMediaFromFolder(item.id).catch(() => {});
-      } else {
-        await deleteMediaFile(blobId).catch(() => {});
-      }
-
-      const fallbackSourceType = item.r2Key
-        ? 'r2'
-        : item.sourceUrl
-        ? detectSourceFromUrl(item.sourceUrl)?.sourceType || 'youtube'
-        : item.sourceType || 'local';
-
-      updateItemAcrossAll(item.id, (i) => ({
-        ...i,
-        sourceType: fallbackSourceType,
-        localBlobId: null,
-        storageBackend: null,
-        isOfflineReady: false,
-        sizeBytes: item.r2Key ? i.sizeBytes : null,
-      }));
-      return true;
-    },
-    [updateItemAcrossAll]
-  );
-
-  // Auto-cleanup hook when an item ends or reaches >= 95% watched
-  const cleanupCompletedItemOfflineBlob = useCallback(
-    async (itemId) => {
-      if (!itemId) return;
-      const nowTs = Date.now();
-      let targetItem = null;
-      for (const pl of playlistsRef.current) {
-        const found = pl.items.find((i) => i.id === itemId);
-        if (found) {
-          targetItem = found;
-          break;
-        }
-      }
-      if (!targetItem) return;
-
-      // Always record completedAt timestamp on the item
-      if (!targetItem.completedAt) {
-        updateItemAcrossAll(itemId, (i) => ({
-          ...i,
-          completedAt: i.completedAt || nowTs,
-        }));
-      }
-
-      if (!autoCleanupWatched) return;
-      if (!targetItem.isOfflineReady || !targetItem.localBlobId || targetItem.pinnedOffline) return;
-      if (cleanedUpCompletedIdsRef.current.has(targetItem.localBlobId)) return;
-
-      cleanedUpCompletedIdsRef.current.add(targetItem.localBlobId);
-      const removed = await stripLocalBlobKeepItem(targetItem);
-      if (removed) {
-        showNotice(`Auto-cleaned watched offline copy of "${targetItem.title}"`, 'info');
-      }
-    },
-    [autoCleanupWatched, stripLocalBlobKeepItem, updateItemAcrossAll, showNotice]
-  );
-
-  // Ensure local IndexedDB usage stays under offlineStorageCapMB before auto-downloading
+  // --- Non-Destructive Storage Cap Check (HARD RULE: Zero Automatic File Deletion) ---
+  // Local files and IndexedDB blobs are NEVER auto-deleted on watch completion or storage thresholds;
+  // files are only removed when the user explicitly clicks "Free Local" or "Delete".
   const ensureStorageUnderCap = useCallback(async () => {
-    const capBytes = Math.max(256, Number(offlineStorageCapMB) || 2048) * 1024 * 1024;
-    let usedBytes = await getTotalStoredBytes();
-    if (usedBytes < capBytes) return { ok: true, usedBytes, capBytes };
-
-    if (autoCleanupWatched) {
-      // Collect all completed, unpinned offline items across playlists (oldest watched first)
-      const candidatesMap = new Map();
-      for (const pl of playlistsRef.current) {
-        for (const item of pl.items || []) {
-          if (!item.isOfflineReady || !item.localBlobId || item.pinnedOffline) continue;
-          const isCompleted =
-            Boolean(item.completedAt) ||
-            (item.duration > 0 && (item.lastPosition || 0) / item.duration >= 0.95);
-          if (isCompleted && !candidatesMap.has(item.id)) {
-            candidatesMap.set(item.id, item);
-          }
-        }
-      }
-
-      const candidates = Array.from(candidatesMap.values()).sort((a, b) => {
-        const aTs = a.completedAt || Date.parse(a.lastWatchedAt || '') || 0;
-        const bTs = b.completedAt || Date.parse(b.lastWatchedAt || '') || 0;
-        return aTs - bTs;
-      });
-
-      for (const item of candidates) {
-        await stripLocalBlobKeepItem(item);
-        usedBytes = await getTotalStoredBytes();
-        if (usedBytes < capBytes) {
-          return { ok: true, usedBytes, capBytes };
-        }
-      }
+    if (hasConfiguredDeviceFolder()) {
+      return { ok: true, usedBytes: 0, capBytes: Infinity };
     }
+    const capBytes = Math.max(256, Number(offlineStorageCapMB) || 2048) * 1024 * 1024;
+    const usedBytes = await getTotalStoredBytes();
+    if (usedBytes < capBytes) return { ok: true, usedBytes, capBytes };
 
     return {
       ok: false,
       usedBytes,
       capBytes,
-      message: 'Storage cap reached — skipped auto-download',
+      message:
+        'Browser storage cap reached — link a Device Folder or click Free Local to clear space.',
     };
-  }, [offlineStorageCapMB, autoCleanupWatched, stripLocalBlobKeepItem]);
+  }, [offlineStorageCapMB]);
 
-  // Only run optional watched auto-cleanup AFTER playback has moved away from the finished video
-  useEffect(() => {
-    const pendingId = pendingCleanupItemIdRef.current;
-    if (pendingId && pendingId !== activeItemId) {
-      pendingCleanupItemIdRef.current = null;
-      cleanupCompletedItemOfflineBlob(pendingId);
-    }
-  }, [activeItemId, cleanupCompletedItemOfflineBlob]);
-
-  // Auto-advance strictly to the next playable item when a video ends (keeps fullscreen active)
+  // Auto-advance strictly to the next playable item when a video ends (never auto-deletes watched files)
   const handleAutoAdvance = useCallback(() => {
-    // Mark completed, and if autoCleanupWatched is enabled, defer cleanup until we switch away
-    // so playback NEVER abruptly stops or unloads the active video!
     if (activeItemId) {
       updateItemAcrossAll(activeItemId, (i) => ({
         ...i,
         completedAt: i.completedAt || Date.now(),
       }));
-      if (autoCleanupWatched) {
-        pendingCleanupItemIdRef.current = activeItemId;
-      }
     }
 
     if (!autoPlayNext) return;
@@ -1914,7 +1876,6 @@ export default function App() {
     }
   }, [
     autoPlayNext,
-    autoCleanupWatched,
     playingPlaylistItems,
     activeItemId,
     isOnline,
@@ -2172,6 +2133,39 @@ export default function App() {
       let importedCount = 0;
 
       try {
+        const folderConfigured = hasConfiguredDeviceFolder(targetPlaylistId);
+        let targetSubDir = null;
+        const plFolderLabel = getPlaylistFolderDisplayInfo(
+          activePlaylist,
+          folderStatus?.folderName || ''
+        ).pathLabel;
+
+        if (folderConfigured) {
+          let rootDir = getActiveFolderHandle();
+          if (!rootDir && needsDeviceFolderReconnect(targetPlaylistId)) {
+            const reconnected = await reconnectDeviceFolder().catch(() => null);
+            if (reconnected) {
+              setFolderStatus({
+                supported: reconnected.supported,
+                linked: reconnected.linked,
+                folderName: reconnected.folderName,
+                permission: reconnected.permission,
+              });
+              rootDir = reconnected.handle || getActiveFolderHandle();
+            }
+          }
+          targetSubDir = await getPlaylistSubfolderHandle(rootDir, activePlaylist, {
+            create: true,
+          });
+          if (!targetSubDir) {
+            showNotice(
+              'Reconnect your Device Study Folder (1-Tap Allow) to save imported files directly to disk.',
+              'error'
+            );
+            return;
+          }
+        }
+
         for (let idx = 0; idx < files.length; idx++) {
           const file = files[idx];
           setLocalImportProgress({
@@ -2182,27 +2176,58 @@ export default function App() {
 
           const info = await extractMediaInfo(file, 5);
           const id = `local:${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
-
-          await saveMediaFile({
+          const resolvedMime = file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4');
+          const baseItem = createLocalQueueItem({
             id,
             fileName: file.name,
-            mimeType: file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4'),
-            sizeBytes: file.size,
-            blob: file,
-            thumbnailDataUrl: info.thumbnailDataUrl,
-            duration: info.duration,
-          });
-
-          const newItem = createLocalQueueItem({
-            id,
-            fileName: file.name,
-            mimeType: file.type || (info.isAudio ? 'audio/mpeg' : 'video/mp4'),
+            mimeType: resolvedMime,
             sizeBytes: file.size,
             thumbnailDataUrl: info.thumbnailDataUrl,
             duration: info.duration,
             resolution: info.resolution || null,
             queueOrder: idx,
           });
+
+          let newItem = baseItem;
+          if (targetSubDir) {
+            const savedFolder = await saveMediaToFolder(
+              id,
+              {
+                blob: file,
+                mimeType: resolvedMime,
+                ext: info.isAudio ? 'mp3' : 'mp4',
+                title: baseItem.title,
+                subFolder: plFolderLabel,
+              },
+              targetSubDir
+            );
+            newItem = {
+              ...baseItem,
+              localBlobId: savedFolder.localBlobId,
+              storageBackend: 'folder',
+              storageSource: 'folder',
+              savedToFolder: true,
+              fileName: savedFolder.fileName,
+              folderFileName: savedFolder.fileName,
+              subFolder: plFolderLabel,
+            };
+          } else {
+            await saveMediaFile({
+              id,
+              fileName: file.name,
+              mimeType: resolvedMime,
+              sizeBytes: file.size,
+              blob: file,
+              thumbnailDataUrl: info.thumbnailDataUrl,
+              duration: info.duration,
+            });
+            newItem = {
+              ...baseItem,
+              storageBackend: 'idb',
+              storageSource: 'idb',
+              savedToFolder: false,
+            };
+          }
 
           if (!firstImportedId) firstImportedId = newItem.id;
           importedCount += 1;
@@ -2234,12 +2259,12 @@ export default function App() {
           'success'
         );
       } catch (err) {
-        showNotice(err?.message || 'Failed to save local media to IndexedDB.', 'error');
+        showNotice(err?.message || 'Failed to save local media.', 'error');
       } finally {
         setLocalImportProgress(null);
       }
     },
-    [activePlaylist.id, activePlaylist.name, showNotice, upsertHistoryItems]
+    [activePlaylist, folderStatus?.folderName, showNotice, upsertHistoryItems]
   );
 
   // Desktop multi-file drag-and-drop listeners
@@ -2298,33 +2323,57 @@ export default function App() {
 
         let blobId = `local-upgrade:${targetItem.id}:${Date.now()}`;
         let storageBackend = 'idb';
+        let savedFileName = null;
+        let savedSubFolder = null;
 
-        // Prefer writing directly to the playlist's subfolder inside the linked Device Study Folder ({videoId}.mp4/.mp3 + .vtt)
+        // Write directly to the playlist's subfolder inside the linked Device Study Folder (<Sanitized Title>.mp4/.mp3 + .vtt)
+        // HARD RULE: Never silently fall back to IndexedDB when a Device Folder is configured!
         const ownerPl =
           playlistsRef.current.find((pl) => pl.items?.some((it) => it.id === targetItem.id)) ||
           activePlaylist;
-        const targetSubDir = await getPlaylistSubfolderHandle(
-          getActiveFolderHandle(),
-          ownerPl,
-          { create: true }
-        );
-        if (targetSubDir) {
-          try {
-            const savedFolder = await saveMediaToFolder(
-              targetItem.id,
-              {
-                blob: file,
-                mimeType: resolvedMime,
-                ext: info.isAudio ? 'mp3' : 'mp4',
-                subtitles: cleanSubs,
-              },
-              targetSubDir
-            );
-            blobId = savedFolder.localBlobId;
-            storageBackend = 'folder';
-          } catch {
-            storageBackend = 'idb';
+        const folderConfigured = hasConfiguredDeviceFolder(ownerPl?.id);
+        if (folderConfigured) {
+          let rootDir = getActiveFolderHandle();
+          if (!rootDir && needsDeviceFolderReconnect(ownerPl?.id)) {
+            const reconnected = await reconnectDeviceFolder().catch(() => null);
+            if (reconnected) {
+              setFolderStatus({
+                supported: reconnected.supported,
+                linked: reconnected.linked,
+                folderName: reconnected.folderName,
+                permission: reconnected.permission,
+              });
+              rootDir = reconnected.handle || getActiveFolderHandle();
+            }
           }
+          const targetSubDir = await getPlaylistSubfolderHandle(rootDir, ownerPl, {
+            create: true,
+          });
+          if (!targetSubDir) {
+            throw new Error(
+              'Reconnect your Device Study Folder (1-Tap Allow) to save directly to disk.'
+            );
+          }
+          const plFolderLabel = getPlaylistFolderDisplayInfo(
+            ownerPl,
+            folderStatus?.folderName || ''
+          ).pathLabel;
+          const savedFolder = await saveMediaToFolder(
+            targetItem.id,
+            {
+              blob: file,
+              mimeType: resolvedMime,
+              ext: info.isAudio ? 'mp3' : 'mp4',
+              subtitles: cleanSubs,
+              title: resolvedTitle || targetItem.title,
+              subFolder: plFolderLabel,
+            },
+            targetSubDir
+          );
+          blobId = savedFolder.localBlobId;
+          storageBackend = 'folder';
+          savedFileName = savedFolder.fileName;
+          savedSubFolder = plFolderLabel;
         }
 
         if (targetItem.localBlobId && !String(targetItem.localBlobId).startsWith('folder:')) {
@@ -2350,6 +2399,10 @@ export default function App() {
           sourceType: 'local',
           localBlobId: blobId,
           storageBackend,
+          storageSource: storageBackend,
+          savedToFolder: storageBackend === 'folder',
+          ...(savedFileName ? { fileName: savedFileName, folderFileName: savedFileName } : {}),
+          ...(savedSubFolder ? { subFolder: savedSubFolder } : {}),
           isOfflineReady: true,
           mimeType: resolvedMime,
           sizeBytes: file.size,
@@ -2405,6 +2458,13 @@ export default function App() {
     checkStorageCap: ensureStorageUnderCap,
     onStorageCapReached: (msg) => {
       showNotice(msg || 'Storage cap reached — paused remaining downloads', 'info');
+    },
+    onFolderReconnectRequired: ({ message }) => {
+      showNotice(
+        message ||
+          'Reconnect your Device Study Folder (1-Tap Allow) to save downloads directly to disk.',
+        'info'
+      );
     },
     onPreflightFailed: (message) => {
       showNotice(message, 'error');
@@ -3147,12 +3207,22 @@ export default function App() {
       isOnline,
       auth?.token,
       updateItemAcrossAll,
-      cleanupCompletedItemOfflineBlob,
     ]
   );
 
   const handleSelectVideo = (item) => {
     const id = item.id || item.videoId;
+    const isFolderItem =
+      item.storageSource === 'folder' ||
+      item.storageBackend === 'folder' ||
+      item.savedToFolder === true ||
+      String(item.localBlobId || '').startsWith('folder:');
+    if (isFolderItem && needsDeviceFolderReconnect(activePlaylist?.id)) {
+      showNotice(
+        'Reconnect your Study Folder (1-Tap Allow) to play this saved disk lecture.',
+        'info'
+      );
+    }
     setActiveItemId(id);
     if (item.sourceType !== 'local') {
       syncSettingsToServer({ activeVideoId: id });
@@ -3210,32 +3280,92 @@ export default function App() {
     }
   };
 
-  // Export a locally cached Device Folder or IndexedDB Blob straight into Downloads / Recent Files
+  // Save to Device Folder (or export duplicate copy to Downloads when forceExportCopy === true)
   const handleExportLocalToDownloads = useCallback(
-    async (item) => {
+    async (item, { forceExportCopy = false } = {}) => {
       const blobId = item?.localBlobId || (item?.sourceType === 'local' ? item.id : null);
       if (!blobId) return;
+
+      const isAlreadyInFolder =
+        item?.storageSource === 'folder' ||
+        item?.storageBackend === 'folder' ||
+        item?.savedToFolder === true ||
+        String(blobId).startsWith('folder:');
+
       try {
+        // Primary "Save to Files" action on supported browsers: migrate/write directly into Device Folder
+        // and mark savedToFolder: true / storageSource: 'folder' so the button confirms "Saved to Folder ✓"
+        if (!forceExportCopy && !isAlreadyInFolder && isFolderStorageSupported()) {
+          let dir = getActiveFolderHandle();
+          let rootName = folderStatus?.folderName || 'StudyMedia';
+          if (!dir) {
+            const status = folderStatus?.linked
+              ? await reconnectDeviceFolder()
+              : await pickAndLinkDeviceFolder();
+            setFolderStatus({
+              supported: status.supported,
+              linked: status.linked,
+              folderName: status.folderName,
+              permission: status.permission,
+            });
+            if (status.permission !== 'granted' || !status.handle) {
+              showNotice('Folder write permission is required to save directly to disk.', 'error');
+              return;
+            }
+            dir = status.handle;
+            rootName = status.folderName || rootName;
+          }
+
+          const ownerPl =
+            playlistsRef.current.find((pl) => pl.items?.some((it) => it.id === item.id)) ||
+            activePlaylist;
+          const targetSubDir =
+            (await getPlaylistSubfolderHandle(dir, ownerPl, { create: true })) || dir;
+          const plFolderLabel = getPlaylistFolderDisplayInfo(ownerPl, rootName).pathLabel;
+
+          const patch = await migrateIndexedDbItemToFolder(
+            item,
+            { getMediaFile, deleteMediaFile, subFolder: plFolderLabel },
+            targetSubDir
+          );
+          updateItemAcrossAll(item.id, (existing) => ({
+            ...existing,
+            ...patch,
+            storageBackend: 'folder',
+            storageSource: 'folder',
+            savedToFolder: true,
+            subFolder: plFolderLabel,
+          }));
+          showNotice(`Saved "${item.title}" directly to "${plFolderLabel}"!`, 'success');
+          return;
+        }
+
+        // Explicit "Export Copy" (or Safari/Firefox fallback where File System Access API is unsupported)
         let record = null;
-        if (getActiveFolderHandle()) {
-          record = await readMediaFromFolder(item.id || blobId).catch(() => null);
+        if (getActiveFolderHandle() || isAlreadyInFolder) {
+          record = await readMediaFromFolder(item.id || blobId, null, {
+            fileName: item.fileName || item.folderFileName,
+            title: item.title,
+          }).catch(() => null);
         }
         if (!record || !record.blob) {
           record = await getMediaFile(blobId);
         }
         if (!record || !record.blob) {
+          if (isAlreadyInFolder && needsDeviceFolderReconnect(activePlaylist?.id)) {
+            showNotice(
+              'Reconnect your Study Folder (1-Tap Allow) to export a copy of this file.',
+              'info'
+            );
+            return;
+          }
           showNotice('Offline media file not found in Device Folder or browser storage.', 'error');
           return;
         }
         const isAudio = (record.mimeType || item.mimeType || '').toLowerCase().startsWith('audio/');
         const ext = isAudio ? 'mp3' : 'mp4';
-        const cleanTitle = (item.title || record.fileName || 'StudyMedia-Lecture')
-          .replace(/\.[^.]+$/, '')
-          .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 120);
-        const downloadName = `${cleanTitle || 'StudyMedia-Lecture'}.${ext}`;
+        const cleanTitle = sanitizeFilename(item.title || record.fileName, 'StudyMedia Lecture');
+        const downloadName = `${cleanTitle}.${ext}`;
 
         const url = URL.createObjectURL(record.blob);
         const a = document.createElement('a');
@@ -3246,40 +3376,62 @@ export default function App() {
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 5000);
-        showNotice(`Saved "${downloadName}" to your Downloads folder!`, 'success');
+
+        updateItemAcrossAll(item.id, (existing) => ({
+          ...existing,
+          exportedToFiles: true,
+        }));
+        showNotice(`Exported "${downloadName}" to your Downloads folder!`, 'success');
       } catch (err) {
-        showNotice(err?.message || 'Could not export file to Downloads.', 'error');
+        if (err?.name !== 'AbortError') {
+          showNotice(err?.message || 'Could not export file to Downloads.', 'error');
+        }
       }
     },
-    [showNotice]
+    [activePlaylist, folderStatus, updateItemAcrossAll, showNotice]
   );
 
-  // Delete ONLY the local offline copy (Device Folder or IndexedDB blob) to free device storage
+  // Delete ONLY the local offline copy (Device Folder or IndexedDB blob) when user explicitly clicks Free Local
   const handleDeleteLocalFile = async (item) => {
     const blobId = item.localBlobId || (item.sourceType === 'local' ? item.id : null);
-    if (String(blobId || '').startsWith('folder:')) {
-      await deleteMediaFromFolder(item.id).catch(() => {});
+    const isFolderItem =
+      item.storageSource === 'folder' ||
+      item.storageBackend === 'folder' ||
+      String(blobId || '').startsWith('folder:');
+    if (isFolderItem) {
+      await deleteMediaFromFolder(item.id, null, {
+        fileName: item.fileName || item.folderFileName,
+        title: item.title,
+      }).catch(() => {});
     } else if (blobId) {
       await deleteMediaFile(blobId).catch(() => {});
     }
 
+    const clearedFolderFields = {
+      localBlobId: null,
+      storageBackend: null,
+      storageSource: null,
+      savedToFolder: false,
+      fileName: null,
+      folderFileName: null,
+      subFolder: null,
+      exportedToFiles: false,
+      isOfflineReady: false,
+    };
+
     if (item.r2Key) {
       updateItemAcrossAll(item.id, (i) => ({
         ...i,
+        ...clearedFolderFields,
         sourceType: 'r2',
-        localBlobId: null,
-        storageBackend: null,
-        isOfflineReady: false,
       }));
       showNotice(`Deleted local copy of "${item.title}" — still available in Cloud Vault.`, 'info');
     } else if (item.sourceUrl) {
       const detected = detectSourceFromUrl(item.sourceUrl);
       updateItemAcrossAll(item.id, (i) => ({
         ...i,
+        ...clearedFolderFields,
         sourceType: detected?.sourceType || 'youtube',
-        localBlobId: null,
-        storageBackend: null,
-        isOfflineReady: false,
         sizeBytes: null,
       }));
       showNotice(`Deleted offline copy of "${item.title}" to free storage.`, 'info');
@@ -3464,12 +3616,16 @@ export default function App() {
           try {
             const patch = await migrateIndexedDbItemToFolder(
               item,
-              { getMediaFile, deleteMediaFile },
+              { getMediaFile, deleteMediaFile, subFolder: targetSubName },
               targetSubDir
             );
             updateItemAcrossAll(item.id, (existing) => ({
               ...existing,
               ...patch,
+              storageBackend: 'folder',
+              storageSource: 'folder',
+              savedToFolder: true,
+              subFolder: targetSubName,
             }));
             savedCount += 1;
           } catch (err) {
@@ -3592,8 +3748,12 @@ export default function App() {
       setR2Transfer({ itemId: item.id, type: 'download', pct: 0 });
       showNotice(`Downloading "${item.title}" for Offline Mode...`, 'info');
       try {
+        const ownerPl =
+          playlistsRef.current.find((pl) => pl.items?.some((it) => it.id === item.id)) ||
+          activePlaylist;
         const offlinePatch = await downloadR2ItemOffline({
           item,
+          playlist: ownerPl,
           onProgress: ({ pct }) => setR2Transfer({ itemId: item.id, type: 'download', pct }),
         });
         updateItemAcrossAll(item.id, (i) => ({
@@ -3774,20 +3934,23 @@ export default function App() {
       try {
         let record = null;
         if (getActiveFolderHandle()) {
-          record = await readMediaFromFolder(itemId).catch(() => null);
+          record = await readMediaFromFolder(itemId, null, {
+            fileName: activeItem.fileName || activeItem.folderFileName,
+            title: activeItem.title,
+          }).catch(() => null);
         }
         if (!record || !Array.isArray(record.subtitles) || record.subtitles.length === 0) {
-          record = await getMediaFile(mediaId);
+          record = await getMediaFile(mediaId).catch(() => null);
         }
         const storedSubs = Array.isArray(record?.subtitles) ? record.subtitles : [];
-        if (storedSubs.length === 0) {
+        const externalUrl = getExternalUrl(activeItem) || '';
+        if (storedSubs.length === 0 && !externalUrl) {
           throw new Error(
-            'No offline WebVTT captions found for this lecture. Re-fetch via Home Sidecar (MP4) first.'
+            'No offline WebVTT captions or YouTube URL found to generate an AI dub for this lecture.'
           );
         }
 
         const tgtBase = String(targetLang || 'es').toLowerCase().split('-')[0];
-        // Prefer native target-language VTT if extracted in Phase 2 (skips Ollama translation!)
         const matchingTargetSub = storedSubs.find((s) => {
           const b = String(s.lang || '').toLowerCase().split('-')[0];
           return b === tgtBase;
@@ -3795,8 +3958,8 @@ export default function App() {
         const englishSub = storedSubs.find((s) =>
           String(s.lang || '').toLowerCase().startsWith('en')
         );
-        const chosenSub = matchingTargetSub || englishSub || storedSubs[0];
-        const sourceLang = matchingTargetSub ? tgtBase : chosenSub.lang || 'en';
+        const chosenSub = matchingTargetSub || englishSub || storedSubs[0] || null;
+        const sourceLang = matchingTargetSub ? tgtBase : chosenSub?.lang || 'en';
 
         const totalDurationSec =
           Number(duration) || Number(activeItem.duration) || Number(record?.duration) || 0;
@@ -3804,7 +3967,8 @@ export default function App() {
         const { blob, sizeBytes } = await generateDubViaSidecar({
           baseUrl: sidecarUrl,
           apiKey: sidecarApiKey,
-          vtt: chosenSub.vtt,
+          vtt: chosenSub?.vtt || '',
+          url: chosenSub?.vtt ? '' : externalUrl,
           sourceLang,
           targetLang: tgtBase,
           voice,
@@ -3955,7 +4119,10 @@ export default function App() {
       try {
         let record = null;
         if (getActiveFolderHandle()) {
-          record = await readMediaFromFolder(itemId).catch(() => null);
+          record = await readMediaFromFolder(itemId, null, {
+            fileName: activeItem.fileName || activeItem.folderFileName,
+            title: activeItem.title,
+          }).catch(() => null);
         }
         if (!record || !Array.isArray(record.subtitles) || record.subtitles.length === 0) {
           record = await getMediaFile(mediaId).catch(() => null);
@@ -4038,11 +4205,16 @@ export default function App() {
     ]
   );
 
-  // Poll Home Sidecar background dub queue for the active lecture & auto-import completed MP3 dubs
+  // Poll Home Sidecar background dub queue ONLY when the user explicitly queued an active dub job
+  // (Part 5: Zero automatic multi-language / dub probing during normal video selection or downloads)
+  const hasActiveQueuedDubs = useMemo(
+    () => queuedDubs.some((q) => q && (q.state === 'queued' || q.state === 'running')),
+    [queuedDubs]
+  );
+
   useEffect(() => {
     const itemId = activeItem?.id;
-    if (!itemId || !sidecarConfigured) {
-      setQueuedDubs([]);
+    if (!itemId || !sidecarConfigured || !hasActiveQueuedDubs) {
       return;
     }
 
@@ -4163,6 +4335,7 @@ export default function App() {
     activeItem?.localBlobId,
     activeItem?.dubs,
     activeAudioTracks,
+    hasActiveQueuedDubs,
     sidecarConfigured,
     sidecarUrl,
     sidecarApiKey,

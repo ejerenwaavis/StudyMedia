@@ -8,6 +8,8 @@ const PLAYLIST_OVERRIDE_PREFIX = 'playlistFolder:';
 
 let folderDbPromise = null;
 let activeFolderHandle = null;
+let rootFolderConfigured = false;
+let configuredRootFolderName = null;
 
 // Per-playlist custom directory overrides: playlistId -> { handle, folderName, permission }
 const playlistFolderOverrides = new Map();
@@ -102,6 +104,30 @@ export function toSafeFileStem(rawId) {
 }
 
 /**
+ * Sanitize a YouTube video title into a clean, readable cross-platform filename stem:
+ * - Strips illegal filesystem characters (/ \ : * ? " < > |) and control characters
+ * - Trims leading/trailing dots & spaces and collapses whitespace
+ * - Caps length safely at 140 chars while preserving readable title characters (&, -, (), dates)
+ * e.g. "Trade Explanation AM Session & Hangman PD Array 07-16-2026"
+ */
+export function sanitizeFilename(rawTitle, fallback = 'StudyMedia Lecture') {
+  const cleaned = String(rawTitle || '')
+    .replace(/\.(mp4|mp3|m4a|webm|mkv)$/i, '')
+    .replace(/[/\\:*?"<>|\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[. ]+|[. ]+$/g, '')
+    .slice(0, 140)
+    .replace(/[. ]+$/g, '');
+
+  if (!cleaned) return fallback;
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(cleaned)) {
+    return `${cleaned}_lecture`;
+  }
+  return cleaned;
+}
+
+/**
  * Sanitize a playlist name into a safe cross-platform directory name:
  * strips / \ : * ? " < > | and control chars, trims whitespace & trailing dots.
  */
@@ -121,6 +147,37 @@ export function getActiveFolderHandle() {
 
 export function setActiveFolderHandle(handle) {
   activeFolderHandle = handle || null;
+  if (handle) {
+    rootFolderConfigured = true;
+    configuredRootFolderName = handle.name || configuredRootFolderName || 'StudyMedia';
+  }
+}
+
+/**
+ * Returns true if the user has configured a global Device Study Folder OR a custom folder override
+ * for `playlistId` (even when browser permission currently needs 1-Tap Reconnect).
+ */
+export function hasConfiguredDeviceFolder(playlistId = null) {
+  if (!isFolderStorageSupported()) return false;
+  if (playlistId && playlistFolderOverrides.has(playlistId)) return true;
+  return Boolean(rootFolderConfigured || activeFolderHandle);
+}
+
+/**
+ * Returns true when a Device Folder is configured for this playlist/app, but write permission
+ * is not currently granted (so StudyMedia should prompt 1-Tap Reconnect instead of dumping to IndexedDB).
+ */
+export function needsDeviceFolderReconnect(playlistId = null) {
+  if (!hasConfiguredDeviceFolder(playlistId)) return false;
+  if (playlistId && playlistFolderOverrides.has(playlistId)) {
+    const ov = playlistFolderOverrides.get(playlistId);
+    return ov?.permission !== 'granted';
+  }
+  return !activeFolderHandle;
+}
+
+export function getConfiguredRootFolderName() {
+  return activeFolderHandle?.name || configuredRootFolderName || null;
 }
 
 /**
@@ -349,6 +406,8 @@ export async function getStoredFolderStatus() {
     const handle = await db.get(HANDLE_STORE, PRIMARY_HANDLE_KEY);
     if (!handle) {
       activeFolderHandle = null;
+      rootFolderConfigured = false;
+      configuredRootFolderName = null;
       return {
         supported: true,
         linked: false,
@@ -358,6 +417,9 @@ export async function getStoredFolderStatus() {
         overrides: listPlaylistFolderOverrides(),
       };
     }
+
+    rootFolderConfigured = true;
+    configuredRootFolderName = handle.name || 'StudyMedia';
 
     let permission = 'prompt';
     if (typeof handle.queryPermission === 'function') {
@@ -415,6 +477,8 @@ export async function pickAndLinkDeviceFolder() {
   const db = await getFolderDB();
   await db.put(HANDLE_STORE, handle, PRIMARY_HANDLE_KEY);
 
+  rootFolderConfigured = true;
+  configuredRootFolderName = handle.name || 'StudyMedia';
   if (permission === 'granted') {
     activeFolderHandle = handle;
   }
@@ -463,6 +527,8 @@ export async function reconnectDeviceFolder() {
  */
 export async function unlinkDeviceFolder() {
   activeFolderHandle = null;
+  rootFolderConfigured = false;
+  configuredRootFolderName = null;
   try {
     const db = await getFolderDB();
     await db.delete(HANDLE_STORE, PRIMARY_HANDLE_KEY);
@@ -561,13 +627,14 @@ export async function saveStreamToFolder(
   response,
   expectedBytes = 0,
   onProgress = null,
-  { signal = null, subtitles = [], mimeType = null } = {},
+  { signal = null, subtitles = [], mimeType = null, title = '', subFolder = '' } = {},
   handleOverride = null
 ) {
   const dir = await ensureWritableHandle(handleOverride);
   if (!dir) {
     const err = new Error('Device Study Folder is not connected or writable.');
     err.isFolderWriteError = true;
+    err.needsReconnect = true;
     throw err;
   }
   if (!response?.body || typeof response.body.getReader !== 'function') {
@@ -577,8 +644,9 @@ export async function saveStreamToFolder(
   }
 
   const stem = toSafeFileStem(videoId);
+  const titleStem = title ? sanitizeFilename(title, stem) : stem;
   const cleanExt = ext === 'mp3' ? 'mp3' : 'mp4';
-  const finalName = `${stem}.${cleanExt}`;
+  const finalName = `${titleStem}.${cleanExt}`;
   const partName = `${finalName}.part`;
   const expected = Number(expectedBytes) > 0 ? Number(expectedBytes) : 0;
 
@@ -720,7 +788,7 @@ export async function saveStreamToFolder(
       throw err;
     }
 
-    const savedSubsCount = await writeSubtitlesToDir(dir, stem, subtitles);
+    const savedSubsCount = await writeSubtitlesToDir(dir, titleStem, subtitles);
 
     registerBoundItemLocation(videoId, {
       dirHandle: dir,
@@ -729,7 +797,7 @@ export async function saveStreamToFolder(
       ext: cleanExt,
       mimeType: cleanExt === 'mp3' ? 'audio/mpeg' : mimeType || 'video/mp4',
       sizeBytes: bytesWritten,
-      isExternalFile: false,
+      isExternalFile: titleStem !== stem,
     });
 
     return {
@@ -737,7 +805,10 @@ export async function saveStreamToFolder(
       localBlobId: `folder:${stem}`,
       storageBackend: 'folder',
       storageSource: 'folder',
+      savedToFolder: true,
       fileName: finalName,
+      folderFileName: finalName,
+      subFolder: subFolder || dir.name || '',
       sizeBytes: bytesWritten,
       mimeType: cleanExt === 'mp3' ? 'audio/mpeg' : mimeType || 'video/mp4',
       savedSubsCount,
@@ -756,49 +827,34 @@ export async function saveStreamToFolder(
  */
 export async function saveMediaToFolder(
   videoId,
-  { blob, mimeType = 'video/mp4', ext = null, subtitles = [] },
+  { blob, mimeType = 'video/mp4', ext = null, subtitles = [], title = '', subFolder = '' },
   handleOverride = null
 ) {
   const dir = await ensureWritableHandle(handleOverride);
   if (!dir) {
-    throw new Error('Device Study Folder is not connected or writable.');
+    const err = new Error('Device Study Folder is not connected or writable.');
+    err.isFolderWriteError = true;
+    err.needsReconnect = true;
+    throw err;
   }
   if (!blob) {
     throw new Error('Missing media blob to write to Device Folder.');
   }
 
   const stem = toSafeFileStem(videoId);
+  const titleStem = title ? sanitizeFilename(title, stem) : stem;
   const isAudio =
     ext === 'mp3' || String(mimeType || '').toLowerCase().startsWith('audio/');
   const cleanExt = isAudio ? 'mp3' : 'mp4';
-  const mediaFileName = `${stem}.${cleanExt}`;
+  const mediaFileName = `${titleStem}.${cleanExt}`;
 
   const fileHandle = await dir.getFileHandle(mediaFileName, { create: true });
   const writable = await fileHandle.createWritable();
   await writable.write(blob);
   await writable.close();
 
-  // Save extracted WebVTT tracks alongside the video as {videoId}.{lang}.vtt
-  let savedSubsCount = 0;
-  if (Array.isArray(subtitles) && subtitles.length > 0) {
-    for (const sub of subtitles) {
-      if (!sub || typeof sub.vtt !== 'string' || !sub.vtt.trim()) continue;
-      const safeLang =
-        String(sub.lang || 'en')
-          .trim()
-          .replace(/[^a-zA-Z0-9_-]/g, '_') || 'en';
-      const vttFileName = `${stem}.${safeLang}.vtt`;
-      try {
-        const subHandle = await dir.getFileHandle(vttFileName, { create: true });
-        const subWritable = await subHandle.createWritable();
-        await subWritable.write(sub.vtt);
-        await subWritable.close();
-        savedSubsCount += 1;
-      } catch {
-        // Never fail the video save if a caption file couldn't be written
-      }
-    }
-  }
+  // Save extracted WebVTT tracks alongside the video as <SanitizedTitle>.<lang>.vtt
+  const savedSubsCount = await writeSubtitlesToDir(dir, titleStem, subtitles);
 
   registerBoundItemLocation(videoId, {
     dirHandle: dir,
@@ -807,14 +863,17 @@ export async function saveMediaToFolder(
     ext: cleanExt,
     mimeType: isAudio ? 'audio/mpeg' : mimeType || 'video/mp4',
     sizeBytes: blob.size,
-    isExternalFile: false,
+    isExternalFile: titleStem !== stem,
   });
 
   return {
     localBlobId: `folder:${stem}`,
     storageBackend: 'folder',
     storageSource: 'folder',
+    savedToFolder: true,
     fileName: mediaFileName,
+    folderFileName: mediaFileName,
+    subFolder: subFolder || dir.name || '',
     sizeBytes: blob.size,
     mimeType: isAudio ? 'audio/mpeg' : mimeType || 'video/mp4',
     savedSubsCount,
@@ -855,28 +914,35 @@ export async function saveDubToFolder(
   };
 }
 
-async function collectSubtitlesFromDir(dir, stem) {
+async function collectSubtitlesFromDir(dir, stems = []) {
   const subtitles = [];
-  if (!dir || !stem) return subtitles;
-  const vttPrefix = `${stem}.`;
+  const validStems = Array.from(new Set((Array.isArray(stems) ? stems : [stems]).filter(Boolean)));
+  if (!dir || validStems.length === 0) return subtitles;
+  const seenLangs = new Set();
+
   try {
     for await (const [name, entry] of dir.entries()) {
-      if (entry.kind !== 'file') continue;
-      if (!name.startsWith(vttPrefix) || !name.toLowerCase().endsWith('.vtt')) continue;
-      const middle = name.slice(vttPrefix.length, -4);
-      if (!middle || middle.startsWith('dub.')) continue;
-      try {
-        const subFile = await entry.getFile();
-        const vttText = await subFile.text();
-        if (vttText && vttText.trim()) {
-          subtitles.push({
-            lang: middle,
-            label: formatLangLabel(middle),
-            vtt: vttText,
-          });
+      if (entry.kind !== 'file' || !name.toLowerCase().endsWith('.vtt')) continue;
+      for (const s of validStems) {
+        const vttPrefix = `${s}.`;
+        if (!name.startsWith(vttPrefix)) continue;
+        const middle = name.slice(vttPrefix.length, -4);
+        if (!middle || middle.startsWith('dub.') || seenLangs.has(middle)) continue;
+        try {
+          const subFile = await entry.getFile();
+          const vttText = await subFile.text();
+          if (vttText && vttText.trim()) {
+            seenLangs.add(middle);
+            subtitles.push({
+              lang: middle,
+              label: formatLangLabel(middle),
+              vtt: vttText,
+            });
+          }
+        } catch {
+          // ignore unreadable subtitle
         }
-      } catch {
-        // ignore unreadable subtitle
+        break;
       }
     }
   } catch {
@@ -887,10 +953,10 @@ async function collectSubtitlesFromDir(dir, stem) {
 }
 
 /**
- * Read a media file ({videoId}.mp4 / .mp3 OR a fuzzy-bound external filename inside a playlist subfolder)
- * plus any matching {videoId}.{lang}.vtt captions directly from disk as a zero-copy File/Blob.
+ * Read a media file (<Sanitized YouTube Title>.mp4, {videoId}.mp4, or fuzzy-bound external filename)
+ * plus any matching .vtt captions directly from disk as a zero-copy File/Blob.
  */
-export async function readMediaFromFolder(videoId, handleOverride = null) {
+export async function readMediaFromFolder(videoId, handleOverride = null, hints = {}) {
   if (!videoId) return null;
   const stem = toSafeFileStem(videoId);
   const bound = boundItemLocations.get(stem);
@@ -899,7 +965,7 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
   let ext = null;
   let resolvedDir = null;
 
-  // 1) Fast path: bound file handle (supports both per-playlist subfolders & fuzzy-matched external files!)
+  // 1) Fast path: bound file handle (supports YouTube title filenames, subfolders & fuzzy-matched files!)
   if (bound && (!handleOverride || handleOverride === bound.dirHandle)) {
     try {
       if (bound.fileHandle) {
@@ -935,13 +1001,20 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
       }
     }
 
+    const hintFileName = hints?.fileName || hints?.folderFileName || bound?.fileName || '';
+    const hintTitleStem = hints?.title ? sanitizeFilename(hints.title, '') : '';
+
     for (const dir of candidateDirs) {
       if (!dir) continue;
-      for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
+
+      // Try exact known filename first (e.g. "Trade Explanation AM Session & Hangman PD Array 07-16-2026.mp4")
+      if (hintFileName) {
         try {
-          const fh = await dir.getFileHandle(`${stem}.${candidateExt}`);
+          const fh = await dir.getFileHandle(hintFileName);
           mediaFile = await fh.getFile();
-          ext = candidateExt;
+          ext = hintFileName.includes('.')
+            ? hintFileName.split('.').pop().toLowerCase()
+            : 'mp4';
           resolvedDir = dir;
           registerBoundItemLocation(videoId, {
             dirHandle: dir,
@@ -952,8 +1025,31 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
           });
           break;
         } catch {
-          // try next extension
+          // try stem patterns next
         }
+      }
+
+      const candidateStems = Array.from(new Set([hintTitleStem, stem].filter(Boolean)));
+      for (const candidateStem of candidateStems) {
+        for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
+          try {
+            const fh = await dir.getFileHandle(`${candidateStem}.${candidateExt}`);
+            mediaFile = await fh.getFile();
+            ext = candidateExt;
+            resolvedDir = dir;
+            registerBoundItemLocation(videoId, {
+              dirHandle: dir,
+              fileHandle: fh,
+              fileName: mediaFile.name,
+              ext,
+              sizeBytes: mediaFile.size,
+            });
+            break;
+          } catch {
+            // try next extension
+          }
+        }
+        if (mediaFile) break;
       }
       if (mediaFile) break;
     }
@@ -961,7 +1057,11 @@ export async function readMediaFromFolder(videoId, handleOverride = null) {
 
   if (!mediaFile) return null;
 
-  const subtitles = await collectSubtitlesFromDir(resolvedDir || handleOverride || activeFolderHandle, stem);
+  const mediaBaseStem = mediaFile.name.replace(/\.(mp4|mp3|webm|m4a)$/i, '');
+  const subtitles = await collectSubtitlesFromDir(
+    resolvedDir || handleOverride || activeFolderHandle,
+    [mediaBaseStem, stem]
+  );
 
   const fallbackMime =
     ext === 'mp3'
@@ -1251,7 +1351,7 @@ export async function scanFolderInventory(handleOverride = null) {
  */
 export async function migrateIndexedDbItemToFolder(
   item,
-  { getMediaFile, deleteMediaFile },
+  { getMediaFile, deleteMediaFile, subFolder = '' },
   handleOverride = null
 ) {
   const dir = await ensureWritableHandle(handleOverride);
@@ -1266,11 +1366,19 @@ export async function migrateIndexedDbItemToFolder(
 
   // Already stored in the Device Folder -> verify & return clean metadata
   if (String(oldBlobId).startsWith('folder:')) {
-    const existing = await readMediaFromFolder(item.id, dir);
+    const existing = await readMediaFromFolder(item.id, dir, {
+      fileName: item.fileName || item.folderFileName,
+      title: item.title,
+    });
     if (existing?.blob) {
       return {
         localBlobId: existing.id,
         storageBackend: 'folder',
+        storageSource: 'folder',
+        savedToFolder: true,
+        fileName: existing.fileName,
+        folderFileName: existing.fileName,
+        subFolder: subFolder || item.subFolder || dir.name || '',
         isOfflineReady: true,
         mimeType: existing.mimeType,
         sizeBytes: existing.sizeBytes,
@@ -1296,6 +1404,8 @@ export async function migrateIndexedDbItemToFolder(
     item.id,
     {
       blob: record.blob,
+      title: item.title || record.fileName || '',
+      subFolder: subFolder || dir.name || '',
       mimeType: record.mimeType || item.mimeType || (isAudio ? 'audio/mpeg' : 'video/mp4'),
       ext: isAudio ? 'mp3' : 'mp4',
       subtitles: Array.isArray(record.subtitles) ? record.subtitles : [],
@@ -1321,6 +1431,11 @@ export async function migrateIndexedDbItemToFolder(
     sourceType: 'local',
     localBlobId: saved.localBlobId,
     storageBackend: 'folder',
+    storageSource: 'folder',
+    savedToFolder: true,
+    fileName: saved.fileName,
+    folderFileName: saved.fileName,
+    subFolder: saved.subFolder,
     isOfflineReady: true,
     mimeType: saved.mimeType,
     sizeBytes: saved.sizeBytes,

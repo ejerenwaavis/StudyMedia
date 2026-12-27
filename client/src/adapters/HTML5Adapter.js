@@ -8,6 +8,7 @@ import {
 } from '../storage/mediaDB';
 import {
   getActiveFolderHandle,
+  hasConfiguredDeviceFolder,
   readMediaFromFolder,
   readDubFromFolder,
   listFolderDubs,
@@ -396,10 +397,17 @@ export class HTML5Adapter extends MediaAdapter {
     let isAudio = isAudioItem(source);
     let storedSubtitles = [];
 
-    // Priority 0: Linked Device Folder on disk ({videoId}.mp4 / .mp3 + {videoId}.{lang}.vtt)
-    if (getActiveFolderHandle() && (source.id || source.localBlobId)) {
+    // Priority 0: Linked Device Folder on disk (<SanitizedTitle>.mp4 / {videoId}.mp4 + .vtt)
+    if ((getActiveFolderHandle() || hasConfiguredDeviceFolder()) && (source.id || source.localBlobId)) {
       try {
-        const folderRecord = await readMediaFromFolder(source.id || source.localBlobId);
+        const folderRecord = await readMediaFromFolder(
+          source.id || source.localBlobId,
+          null,
+          {
+            fileName: source.fileName || source.folderFileName,
+            title: source.title,
+          }
+        );
         if (this.destroyed) return;
         if (folderRecord && folderRecord.blob) {
           if (folderRecord.mimeType && folderRecord.mimeType.toLowerCase().startsWith('audio/')) {

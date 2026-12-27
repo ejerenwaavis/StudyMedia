@@ -459,22 +459,14 @@ export default function SettingsModal({
                 </select>
               </div>
 
-              <label className="flex cursor-pointer items-start justify-between gap-3">
-                <div>
-                  <p className="text-xs font-semibold text-zinc-200">
-                    Auto-cleanup watched offline episodes
-                  </p>
-                  <p className="text-[11px] text-zinc-500">
-                    Off by default. When enabled, frees local IndexedDB blobs only after a lecture finishes completely and you move to another video. Pin any lecture to keep it offline.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={cleanupWatched}
-                  onChange={(e) => setCleanupWatched(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
-                />
-              </label>
+              <div className="flex items-start gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-300">
+                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>
+                  <strong>Auto-Delete Disabled:</strong> Downloaded lectures are never automatically
+                  deleted after watching or when storage fills up. Files are only removed when you
+                  explicitly click <strong>Free Local</strong> or <strong>Delete</strong>.
+                </span>
+              </div>
             </div>
           </div>
 
@@ -670,7 +662,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v4.4 • Dec 24
+              StudyMedia v4.5 • Dec 27
             </span>
             <div className="flex items-center gap-2">
               <button

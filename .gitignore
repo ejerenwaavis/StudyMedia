@@ -17,3 +17,5 @@ tmp/
 
 sidecar/staged/
 sidecar/tmp/
+sidecar/sidecar_cache/
+sidecar_cache/

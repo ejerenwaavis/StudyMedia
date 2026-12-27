@@ -246,10 +246,11 @@ export async function waitForSidecarJob({
   baseUrl,
   apiKey,
   url,
+  title = '',
   format = 'mp4',
   quality = 'max',
-  primarySubLangOnly = false,
-  primarySubLang = 'en',
+  includeDubs = false,
+  dubLanguage = '',
   signal,
   onProgress,
 }) {
@@ -263,7 +264,7 @@ export async function waitForSidecarJob({
   }
 
   onProgress?.({
-    phase: 'Starting yt-dlp...',
+    phase: 'Checking Sidecar library...',
     state: 'queued',
     percent: 0,
     pct: null,
@@ -273,7 +274,7 @@ export async function waitForSidecarJob({
     totalBytes: 0,
   });
 
-  // Step 1: Start async extraction job
+  // Step 1: Start async extraction job (single-language default; checks PC SSD cache first!)
   let startRes;
   try {
     startRes = await fetch(`${cleanUrl}/extract/start`, {
@@ -281,10 +282,11 @@ export async function waitForSidecarJob({
       headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         url,
+        title: String(title || ''),
         format,
         quality: resolvedQuality,
-        primarySubLangOnly: Boolean(primarySubLangOnly),
-        primarySubLang: String(primarySubLang || 'en'),
+        includeDubs: Boolean(includeDubs),
+        dubLanguage: String(dubLanguage || ''),
       }),
       signal,
     });
@@ -342,17 +344,21 @@ export async function waitForSidecarJob({
     }).catch(() => {});
   };
 
-  // Step 2: Poll job status every 1000ms until 'ready' or 'error'
+  // Step 2: Poll job status every 1000ms until 'ready' or 'error' (fast-path 50ms on SSD cache hit!)
   let transientFailures = 0;
   let readyFileSize = 0;
   let readyResolution = null;
-  let readyTitle = null;
+  let readyTitle = startData?.title || null;
+  let readySanitizedTitle = startData?.sanitizedTitle || null;
+  let cacheHit = Boolean(startData?.cacheHit);
   let hasReadySubtitles = false;
   let readySubtitleMeta = [];
+  let firstPoll = true;
 
   while (true) {
     try {
-      await sleepWithAbort(1000, signal);
+      await sleepWithAbort(firstPoll && cacheHit ? 50 : 1000, signal);
+      firstPoll = false;
     } catch (err) {
       cancelJobBestEffort();
       throw err;
@@ -458,7 +464,9 @@ export async function waitForSidecarJob({
     if (status.state === 'ready') {
       readyFileSize = status.fileSize || 0;
       readyResolution = status.resolution || null;
-      readyTitle = status.title || null;
+      readyTitle = status.title || readyTitle || null;
+      readySanitizedTitle = status.sanitizedTitle || readySanitizedTitle || null;
+      cacheHit = Boolean(status.cacheHit || cacheHit);
       hasReadySubtitles = Array.isArray(status.subtitles) && status.subtitles.length > 0;
       readySubtitleMeta = Array.isArray(status.subtitles) ? status.subtitles : [];
       break;
@@ -472,6 +480,8 @@ export async function waitForSidecarJob({
     readyFileSize,
     readyResolution,
     readyTitle,
+    readySanitizedTitle,
+    cacheHit,
     hasReadySubtitles,
     readySubtitleMeta,
   };
@@ -547,6 +557,23 @@ export async function openStagedDownload({ baseUrl, apiKey, jobId, format = 'mp4
       title = rawHeaderTitle.trim() || null;
     }
   }
+  if (!title) {
+    const cd = dlRes.headers.get('content-disposition') || '';
+    const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        title = decodeURIComponent(utf8Match[1]).replace(/\.(mp4|mp3|m4a|webm)$/i, '').trim() || null;
+      } catch {
+        // ignore
+      }
+    }
+    if (!title) {
+      const asciiMatch = cd.match(/filename="([^"]+)"/i);
+      if (asciiMatch?.[1]) {
+        title = asciiMatch[1].replace(/\.(mp4|mp3|m4a|webm)$/i, '').trim() || null;
+      }
+    }
+  }
 
   return {
     res: dlRes,
@@ -554,6 +581,7 @@ export async function openStagedDownload({ baseUrl, apiKey, jobId, format = 'mp4
     totalBytes: Number(dlRes.headers.get('content-length')) || 0,
     title,
     resolution: dlRes.headers.get('x-media-resolution') || null,
+    cacheStatus: dlRes.headers.get('x-sidecar-cache') || null,
   };
 }
 
@@ -738,7 +766,8 @@ export async function extractViaSidecar(opts) {
 export async function generateDubViaSidecar({
   baseUrl,
   apiKey,
-  vtt,
+  vtt = '',
+  url = '',
   sourceLang = 'en',
   targetLang = 'es',
   voice = '',
@@ -753,8 +782,8 @@ export async function generateDubViaSidecar({
   if (!cleanUrl || !resolvedKey) {
     throw new Error('Home Sidecar URL and API key must be configured in Settings.');
   }
-  if (!vtt || !vtt.trim()) {
-    throw new Error('Captions (WebVTT) are required to generate an AI dub.');
+  if ((!vtt || !vtt.trim()) && (!url || !url.trim())) {
+    throw new Error('Captions (WebVTT) or a valid YouTube URL are required to generate an AI dub.');
   }
 
   onProgress?.({ state: 'queued', phase: 'Starting AI dubbing...', percent: 0 });
@@ -763,7 +792,8 @@ export async function generateDubViaSidecar({
     method: 'POST',
     headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({
-      vtt,
+      vtt: vtt || '',
+      url: url || '',
       sourceLang,
       targetLang,
       voice,

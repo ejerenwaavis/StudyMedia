@@ -131,6 +131,8 @@ function SortableQueueCard({
   onTriggerReplaceFile,
   onFetchViaSidecar,
   onCancelQueuedDownload,
+  folderNeedsReconnect = false,
+  onReconnectDeviceFolder,
   videoQuality = 'max',
   tab,
   reorderMode = false,
@@ -155,7 +157,11 @@ function SortableQueueCard({
   const externalUrl = getExternalUrl(item);
   const audioOnly = isAudioItem(item);
   const isDetailsView = viewMode === 'details';
-  const isFolderStored = String(item.localBlobId || '').startsWith('folder:');
+  const isFolderStored =
+    item.storageSource === 'folder' ||
+    item.storageBackend === 'folder' ||
+    item.savedToFolder === true ||
+    String(item.localBlobId || '').startsWith('folder:');
   const pct =
     item.duration > 0
       ? Math.min(100, Math.round((item.lastPosition / item.duration) * 100))
@@ -317,30 +323,52 @@ function SortableQueueCard({
           </p>
 
           <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-zinc-500">
-            <span
-              title={
-                item.isOfflineReady
-                  ? isFolderStored
-                    ? 'Stored directly in your linked Device Study Folder'
-                    : 'Stored offline in browser IndexedDB'
-                  : 'Ready to download'
-              }
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
-                item.isOfflineReady
-                  ? 'bg-emerald-500/15 text-emerald-400'
-                  : 'bg-zinc-800/80 text-zinc-400'
-              }`}
-            >
-              {item.isOfflineReady ? (
-                <>
-                  {isFolderStored ? <FolderCheck className="h-2.5 w-2.5" /> : <HardDrive className="h-2.5 w-2.5" />}
-                  Offline{item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
-                  {item.resolution ? ` • ${item.resolution}` : ''}
-                </>
-              ) : (
-                'Ready'
-              )}
-            </span>
+            {isFolderStored && folderNeedsReconnect ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onReconnectDeviceFolder?.();
+                }}
+                title="Saved in your Device Study Folder — tap to grant 1-Tap Allow access"
+                className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300 ring-1 ring-amber-500/35 hover:bg-amber-500/25"
+              >
+                <FolderOpen className="h-2.5 w-2.5" />
+                Reconnect Folder
+              </button>
+            ) : (
+              <span
+                title={
+                  item.isOfflineReady
+                    ? isFolderStored
+                      ? item.subFolder && item.fileName
+                        ? `Saved in Device Folder: ${item.subFolder} / ${item.fileName}`
+                        : 'Stored directly in your linked Device Study Folder'
+                      : 'Stored offline in browser IndexedDB'
+                    : 'Ready to download'
+                }
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${
+                  item.isOfflineReady
+                    ? 'bg-emerald-500/15 text-emerald-400'
+                    : 'bg-zinc-800/80 text-zinc-400'
+                }`}
+              >
+                {item.isOfflineReady ? (
+                  <>
+                    {isFolderStored ? (
+                      <FolderCheck className="h-2.5 w-2.5" />
+                    ) : (
+                      <HardDrive className="h-2.5 w-2.5" />
+                    )}
+                    {isFolderStored ? 'Folder' : 'Offline'}
+                    {item.sizeBytes ? ` • ${formatBytes(item.sizeBytes)}` : ''}
+                    {item.resolution ? ` • ${item.resolution}` : ''}
+                  </>
+                ) : (
+                  'Ready'
+                )}
+              </span>
+            )}
 
             {item.r2Key && (
               <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-300">
@@ -677,8 +705,8 @@ function SortableQueueCard({
                 }`}
                 title={
                   item.pinnedOffline
-                    ? 'Pinned offline (protected from auto-cleanup — click to unpin)'
-                    : 'Pin offline so auto-cleanup keeps this episode on device'
+                    ? 'Bookmarked lecture (click to unpin)'
+                    : 'Bookmark / pin priority lecture'
                 }
               >
                 <Pin className="h-2.5 w-2.5" />
@@ -686,17 +714,63 @@ function SortableQueueCard({
               </button>
             )}
 
-            {item.isOfflineReady && onExportLocalFile && (
-              <button
-                type="button"
-                onClick={() => onExportLocalFile(item)}
-                className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
-                title="Save a copy directly to your device Downloads / Recent Files folder"
-              >
-                <Download className="h-2.5 w-2.5" />
-                Save to Files
-              </button>
-            )}
+            {item.isOfflineReady &&
+              (isFolderStored ? (
+                <>
+                  <span
+                    title={
+                      item.subFolder && item.fileName
+                        ? `Saved in ${item.subFolder} / ${item.fileName}`
+                        : 'Already saved directly in your linked Device Study Folder'
+                    }
+                    className="inline-flex cursor-default items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
+                  >
+                    <FolderCheck className="h-2.5 w-2.5" />
+                    Saved to Folder &#10003;
+                  </span>
+                  {onExportLocalFile && (
+                    <button
+                      type="button"
+                      onClick={() => onExportLocalFile(item, { forceExportCopy: true })}
+                      className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-obsidian-700 hover:text-white"
+                      title="Export an additional standalone copy to browser Downloads"
+                    >
+                      <Download className="h-2.5 w-2.5" />
+                      Export Copy
+                    </button>
+                  )}
+                </>
+              ) : item.exportedToFiles ? (
+                <>
+                  <span className="inline-flex cursor-default items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    <Check className="h-2.5 w-2.5" />
+                    Saved to Files &#10003;
+                  </span>
+                  {onExportLocalFile && (
+                    <button
+                      type="button"
+                      onClick={() => onExportLocalFile(item, { forceExportCopy: true })}
+                      className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-obsidian-700 hover:text-white"
+                      title="Export another copy"
+                    >
+                      <Download className="h-2.5 w-2.5" />
+                      Export Copy
+                    </button>
+                  )}
+                </>
+              ) : (
+                onExportLocalFile && (
+                  <button
+                    type="button"
+                    onClick={() => onExportLocalFile(item)}
+                    className="inline-flex items-center gap-1 rounded-md bg-obsidian-800/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:bg-obsidian-700 hover:text-white"
+                    title="Save directly into your Device Study Folder (or device Downloads)"
+                  >
+                    <Download className="h-2.5 w-2.5" />
+                    Save to Files
+                  </button>
+                )
+              ))}
 
             {item.isOfflineReady && onDeleteLocalFile && (
               <button
@@ -1029,7 +1103,13 @@ export default function QueuePanel({
     () =>
       selectedItems.filter(
         (item) =>
-          item.isOfflineReady && !String(item.localBlobId || '').startsWith('folder:')
+          item.isOfflineReady &&
+          !(
+            item.storageSource === 'folder' ||
+            item.storageBackend === 'folder' ||
+            item.savedToFolder === true ||
+            String(item.localBlobId || '').startsWith('folder:')
+          )
       ),
     [selectedItems]
   );
@@ -2511,6 +2591,12 @@ export default function QueuePanel({
                     onTriggerReplaceFile={triggerReplaceFile}
                     onFetchViaSidecar={onFetchViaSidecar}
                     onCancelQueuedDownload={onCancelQueuedDownload}
+                    folderNeedsReconnect={Boolean(
+                      activePlaylistOverride
+                        ? activePlaylistOverride.permission !== 'granted'
+                        : folderStatus?.linked && folderStatus?.permission !== 'granted'
+                    )}
+                    onReconnectDeviceFolder={onReconnectDeviceFolder}
                     videoQuality={videoQuality}
                     tab="queue"
                     reorderMode={reorderMode}
@@ -2558,6 +2644,10 @@ export default function QueuePanel({
                 onTriggerReplaceFile={triggerReplaceFile}
                 onFetchViaSidecar={onFetchViaSidecar}
                 onCancelQueuedDownload={onCancelQueuedDownload}
+                folderNeedsReconnect={Boolean(
+                  folderStatus?.linked && folderStatus?.permission !== 'granted'
+                )}
+                onReconnectDeviceFolder={onReconnectDeviceFolder}
                 videoQuality={videoQuality}
                 tab="history"
               />

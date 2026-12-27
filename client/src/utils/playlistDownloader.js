@@ -16,6 +16,10 @@ import {
 import {
   getActiveFolderHandle,
   getPlaylistSubfolderHandle,
+  getPlaylistFolderDisplayInfo,
+  hasConfiguredDeviceFolder,
+  needsDeviceFolderReconnect,
+  sanitizeFilename,
   readMediaFromFolder,
   saveStreamToFolder,
 } from '../storage/folderStorage.js';
@@ -947,15 +951,20 @@ export class UnifiedSidecarQueue {
   async _bindIfAlreadyOffline(entry) {
     const targetDir = await this._resolveTargetDirForEntry(entry, { create: false });
     const activeFolder = getActiveFolderHandle();
+    const hints = { title: entry.title };
     if (targetDir || activeFolder) {
       const existingDisk =
         (targetDir
-          ? await readMediaFromFolder(entry.itemId, targetDir).catch(() => null)
+          ? await readMediaFromFolder(entry.itemId, targetDir, hints).catch(() => null)
           : null) ||
         (activeFolder && activeFolder !== targetDir
-          ? await readMediaFromFolder(entry.itemId, activeFolder).catch(() => null)
+          ? await readMediaFromFolder(entry.itemId, activeFolder, hints).catch(() => null)
           : null);
       if (existingDisk?.blob) {
+        const resolvedPl = this.callbacks.resolvePlaylistObj?.(entry?.playlistId) || null;
+        const folderInfo = getPlaylistFolderDisplayInfo(
+          resolvedPl || (entry?.playlistName ? { id: entry.playlistId, name: entry.playlistName } : null)
+        );
         entry.status = 'done';
         entry.error = null;
         entry.progress = {
@@ -974,6 +983,10 @@ export class UnifiedSidecarQueue {
             localBlobId: existingDisk.id,
             storageBackend: 'folder',
             storageSource: 'folder',
+            savedToFolder: true,
+            fileName: existingDisk.fileName,
+            folderFileName: existingDisk.fileName,
+            subFolder: folderInfo.pathLabel,
             isOfflineReady: true,
             mimeType: existingDisk.mimeType,
             sizeBytes: existingDisk.sizeBytes,
@@ -987,6 +1000,7 @@ export class UnifiedSidecarQueue {
         return true;
       }
     } else if (
+      !hasConfiguredDeviceFolder(entry?.playlistId) &&
       entry.localBlobId &&
       (await hasMediaFile(entry.localBlobId).catch(() => false))
     ) {
@@ -1007,6 +1021,44 @@ export class UnifiedSidecarQueue {
       return true;
     }
     return false;
+  }
+
+  _pauseForFolderReconnect(reasonMsg = null) {
+    if (this.disconnectedPause) return 0;
+    let pausedCount = 0;
+    for (const entry of this.queue) {
+      if (!entry || entry.status === 'done') continue;
+      pausedCount += 1;
+      if (entry._abort) entry._abort.abort();
+      if (entry.status !== 'error') {
+        entry.status = 'paused';
+      }
+      entry.progress = {
+        phase: 'Reconnect Device Folder (1-Tap Allow) to save...',
+        pct: entry.progress?.pct || 0,
+        speed: null,
+        eta: null,
+        receivedBytes: 0,
+        totalBytes: 0,
+      };
+    }
+    this.paused = true;
+    this.disconnectedPause = true;
+    this.stopLanes = true;
+    this.awaitingReconnect = false;
+    this._persistQueue();
+    this._flushResumeWaiters();
+
+    const msg =
+      reasonMsg ||
+      `Reconnect your Device Study Folder (1-Tap Allow) so ${pausedCount} queued item${
+        pausedCount === 1 ? ' saves' : 's save'
+      } directly to disk.`;
+    this.callbacks.onFolderReconnectRequired?.({
+      count: pausedCount,
+      message: msg,
+    });
+    return pausedCount;
   }
 
   _handleSidecarDisconnect(entry, err) {
@@ -1047,6 +1099,21 @@ export class UnifiedSidecarQueue {
     const cfg = this.callbacks.getSidecarConfig?.() || {};
     const sidecarUrl = cfg.sidecarUrl;
     const sidecarApiKey = cfg.sidecarApiKey;
+
+    // Step 0: If a Device Folder is configured, NEVER silently dump downloads into IndexedDB —
+    // require 1-Tap Reconnect first if browser folder permission is currently 'prompt'/'denied'.
+    const firstPending = this.queue.find((e) => e && isUnfinishedStatus(e.status));
+    if (
+      firstPending &&
+      hasConfiguredDeviceFolder(firstPending.playlistId) &&
+      needsDeviceFolderReconnect(firstPending.playlistId)
+    ) {
+      this._pauseForFolderReconnect();
+      this.lane1Active = false;
+      this.lane2Active = false;
+      this._emit();
+      return;
+    }
 
     // Step 1: Pre-flight health check (3.5s timeout for Tailscale DERP wakeup)
     const health = await checkSidecarHealth(sidecarUrl, sidecarApiKey, 3500);
@@ -1226,18 +1293,16 @@ export class UnifiedSidecarQueue {
         }
 
         const liveCfg = this.callbacks.getSidecarConfig?.() || {};
-        const primarySubLang = this.callbacks.getPrimarySubLang?.() || 'en';
-        const isBulkSession =
-          this.sessionProcessed > 0 || this.queue.filter((e) => e.status === 'queued').length > 1;
 
         let itemSucceeded = false;
+        let wasCacheHit = false;
         let retry429Count = 0;
 
         while (!this.clearAllRequested && !this.stopLanes && !signal.aborted) {
           entry.status = 'downloading';
           entry.error = null;
           entry.progress = {
-            phase: 'Starting yt-dlp...',
+            phase: 'Checking Sidecar library...',
             pct: 0,
             speed: null,
             eta: null,
@@ -1252,10 +1317,9 @@ export class UnifiedSidecarQueue {
               baseUrl: liveCfg.sidecarUrl,
               apiKey: liveCfg.sidecarApiKey,
               url: entry.url,
+              title: entry.title || '',
               format: entry.format,
               quality: entry.quality,
-              primarySubLangOnly: isBulkSession,
-              primarySubLang,
               signal,
               onProgress: (prog) => {
                 if (entry.status !== 'downloading') return;
@@ -1280,17 +1344,21 @@ export class UnifiedSidecarQueue {
               break;
             }
 
-            // Lane 1 done: file is staged on the PC. Hand off to Lane 2 and move on.
+            // Lane 1 done: file is cached/staged on the PC. Hand off to Lane 2 and move on.
+            wasCacheHit = Boolean(job.cacheHit);
             entry.status = 'staged';
             entry.jobId = job.jobId;
             entry.stagedInfo = {
               fileSize: job.readyFileSize || 0,
               resolution: job.readyResolution || null,
-              title: job.readyTitle || null,
+              title: job.readyTitle || entry.title || null,
+              cacheHit: wasCacheHit,
               subtitleCount: Array.isArray(job.readySubtitleMeta) ? job.readySubtitleMeta.length : 0,
             };
             entry.progress = {
-              phase: 'Staged on PC — waiting to save to device',
+              phase: wasCacheHit
+                ? 'SSD Cache Hit — saving to device...'
+                : 'Staged on PC — waiting to save to device',
               pct: 100,
               speed: null,
               eta: null,
@@ -1404,9 +1472,10 @@ export class UnifiedSidecarQueue {
 
         if (this.clearAllRequested || this.stopLanes) break;
 
-        // Randomized 15–35s pacing cooldown ONLY when another queued item is waiting next
+        // Randomized 15–35s pacing cooldown ONLY when YouTube was actually contacted (!wasCacheHit)
+        // and another queued item is waiting next!
         const nextQueued = this.queue.find((e) => e.status === 'queued');
-        if (nextQueued && (itemSucceeded || entry.status === 'error')) {
+        if (nextQueued && !wasCacheHit && (itemSucceeded || entry.status === 'error')) {
           const cooldownSec = randomCooldownSeconds();
           const cooldownAbort = new AbortController();
           nextQueued._abort = cooldownAbort;
@@ -1509,12 +1578,25 @@ export class UnifiedSidecarQueue {
     this._persistQueue();
     this._emit();
 
-    let forceIdb = false;
     let attempt = 0;
+    const folderIsConfigured = hasConfiguredDeviceFolder(entry?.playlistId);
 
     while (true) {
       attempt += 1;
       try {
+        // Hard Rule (Part 2): Never silently fall back to IndexedDB when a Device Folder is configured!
+        const targetDir = folderIsConfigured
+          ? await this._resolveTargetDirForEntry(entry, { create: true })
+          : null;
+        if (folderIsConfigured && !targetDir) {
+          const folderErr = new Error(
+            'Reconnect your Device Study Folder (1-Tap Allow) to save downloads directly to disk.'
+          );
+          folderErr.isFolderWriteError = true;
+          folderErr.needsReconnect = true;
+          throw folderErr;
+        }
+
         let subtitles = [];
         if (ext === 'mp4' && (entry.stagedInfo?.subtitleCount || 0) > 0) {
           subtitles = await fetchStagedSubtitles({ baseUrl, apiKey, jobId: entry.jobId, signal });
@@ -1528,7 +1610,7 @@ export class UnifiedSidecarQueue {
           signal,
         });
         const expectedBytes = opened.totalBytes || entry.stagedInfo?.fileSize || 0;
-        const resolvedTitle = opened.title || entry.stagedInfo?.title || null;
+        const resolvedTitle = opened.title || entry.stagedInfo?.title || entry.title || null;
         const resolvedResolution = opened.resolution || entry.stagedInfo?.resolution || null;
 
         const onProg = ({ bytesWritten, totalBytes, pct }) => {
@@ -1545,32 +1627,43 @@ export class UnifiedSidecarQueue {
 
         let blobId;
         let storageBackend;
+        let savedFileName;
+        let savedSubFolder = null;
         let sizeBytes;
         let mimeType;
         let info;
 
-        const targetDir = !forceIdb
-          ? await this._resolveTargetDirForEntry(entry, { create: true })
-          : null;
-
-        if (targetDir && !forceIdb) {
-          // Zero-RAM atomic direct-to-disk streaming into playlist subfolder (or general folder fallback)
+        if (folderIsConfigured && targetDir) {
+          const resolvedPl = this.callbacks.resolvePlaylistObj?.(entry?.playlistId) || null;
+          const folderInfo = getPlaylistFolderDisplayInfo(
+            resolvedPl ||
+              (entry?.playlistName ? { id: entry.playlistId, name: entry.playlistName } : null)
+          );
+          // Zero-RAM atomic direct-to-disk streaming using the exact sanitized YouTube video title!
           const saved = await saveStreamToFolder(
             entry.itemId,
             ext,
             opened.res,
             expectedBytes,
             onProg,
-            { signal, subtitles, mimeType: opened.mimeType },
+            {
+              signal,
+              subtitles,
+              mimeType: opened.mimeType,
+              title: resolvedTitle || entry.title || '',
+              subFolder: folderInfo.pathLabel,
+            },
             targetDir
           );
           blobId = saved.localBlobId;
           storageBackend = 'folder';
+          savedFileName = saved.fileName;
+          savedSubFolder = saved.subFolder || folderInfo.pathLabel;
           sizeBytes = saved.sizeBytes;
           mimeType = saved.mimeType;
           info = await extractMediaInfo(saved.file, 5).catch(() => ({}));
         } else {
-          // Verified IndexedDB fallback (Safari / Firefox / unlinked folder)
+          // IndexedDB storage ONLY when no Device Folder is configured (e.g. Safari/Firefox or unlinked)
           const chunks = [];
           let received = 0;
           const reader = opened.res.body?.getReader?.();
@@ -1615,12 +1708,12 @@ export class UnifiedSidecarQueue {
             throw integrityErr;
           }
 
-          const safeBase = (resolvedTitle || entry.title || `studymedia-${Date.now()}`)
-            .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 120);
-          const fileName = `${safeBase || `studymedia-${Date.now()}`}.${ext}`;
+          const safeBase = sanitizeFilename(
+            resolvedTitle || entry.title || '',
+            `StudyMedia Lecture ${entry.itemId}`
+          );
+          const fileName = `${safeBase}.${ext}`;
+          savedFileName = fileName;
           const fileLike = new File([blob], fileName, { type: opened.mimeType });
           info = await extractMediaInfo(fileLike, 5).catch(() => ({}));
 
@@ -1644,7 +1737,7 @@ export class UnifiedSidecarQueue {
           mimeType = opened.mimeType;
         }
 
-        // Atomic write succeeded -> free PC disk space
+        // Atomic write succeeded -> release Sidecar job slot (SSD cache copy stays on PC!)
         await ackStagedJob({ baseUrl, apiKey, jobId: entry.jobId });
         entry.jobId = null;
         entry.stagedInfo = null;
@@ -1670,6 +1763,11 @@ export class UnifiedSidecarQueue {
             sourceType: 'local',
             localBlobId: blobId,
             storageBackend,
+            storageSource: storageBackend === 'folder' ? 'folder' : 'idb',
+            savedToFolder: storageBackend === 'folder',
+            fileName: savedFileName,
+            folderFileName: storageBackend === 'folder' ? savedFileName : null,
+            subFolder: savedSubFolder,
             isOfflineReady: true,
             ...(resolvedTitle && hasPlaceholderTitle ? { title: resolvedTitle } : {}),
             mimeType,
@@ -1733,12 +1831,16 @@ export class UnifiedSidecarQueue {
           return;
         }
 
-        // Device Folder unwritable -> fall back to verified IndexedDB (file is still staged on PC)
-        if (err?.isFolderWriteError && !forceIdb) {
-          forceIdb = true;
-          entry.progress = { ...entry.progress, phase: 'Folder unavailable — saving to browser storage...' };
-          this._emit();
-          continue;
+        // Hard Rule (Part 2): When a Device Folder is configured, NEVER dump into IndexedDB —
+        // pause non-destructively and prompt the user to reconnect their folder!
+        if (err?.isFolderWriteError) {
+          entry._abort = null;
+          this._pauseForFolderReconnect(
+            err?.needsReconnect
+              ? null
+              : `${err.message || 'Device Folder write failed'} — reconnect folder to resume saving to disk.`
+          );
+          return;
         }
 
         // Truncated/corrupted transfer (bad byte count) -> discard partial and retry from the staged file
