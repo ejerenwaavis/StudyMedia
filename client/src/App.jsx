@@ -74,6 +74,7 @@ import {
   clearAllMediaFiles,
   extractMediaInfo,
   getTotalStoredBytes,
+  listMediaFilesMetadata,
 } from './storage/mediaDB';
 import {
   isFolderStorageSupported,
@@ -674,13 +675,25 @@ export default function App() {
   const activeItem = useMemo(() => {
     if (!activeItemId) return null;
     const inActive = queue.find((i) => (i.id || i.videoId) === activeItemId);
-    if (inActive) return inActive;
+    if (inActive) {
+      return {
+        ...inActive,
+        playlistId: inActive.playlistId || activePlaylist?.id || null,
+        playlistTitle: inActive.playlistTitle || activePlaylist?.name || null,
+      };
+    }
     for (const pl of playlists) {
       const found = pl.items.find((i) => (i.id || i.videoId) === activeItemId);
-      if (found) return found;
+      if (found) {
+        return {
+          ...found,
+          playlistId: found.playlistId || pl.id || null,
+          playlistTitle: found.playlistTitle || pl.name || null,
+        };
+      }
     }
     return historyItems.find((i) => (i.id || i.videoId) === activeItemId) || null;
-  }, [activeItemId, queue, playlists, historyItems]);
+  }, [activeItemId, queue, activePlaylist, playlists, historyItems]);
 
   // Playlist currently playing from (used by Next/Prev hardware & deck controls)
   const playingPlaylistItems = useMemo(() => {
@@ -1072,6 +1085,77 @@ export default function App() {
 
         setNearMatchesByPlaylist(nextNearMatches);
 
+        // Pass 3 (v4.5.1): Seamless IndexedDB -> Device Folder Auto-Migration
+        // Whenever a writable Device Folder is connected, automatically migrate any legacy/browser-stored
+        // IndexedDB blobs into their target playlist subfolder (<SanitizedTitle>.<ext>) and clear
+        // the duplicate IndexedDB entry ONLY after the disk write succeeds.
+        let migratedCount = 0;
+        if (rootDir) {
+          const idbMetaList = await listMediaFilesMetadata().catch(() => []);
+          const idbKeySet = new Set(
+            (idbMetaList || [])
+              .filter((m) => m && m.id && Number(m.sizeBytes) > 0)
+              .map((m) => m.id)
+          );
+
+          if (idbKeySet.size > 0) {
+            const migratedIds = new Set();
+            for (const pl of currentPlaylists) {
+              if (!pl || !Array.isArray(pl.items)) continue;
+              const plFolderLabel = getPlaylistFolderDisplayInfo(
+                pl,
+                rootDir?.name || ''
+              ).pathLabel;
+
+              for (const item of pl.items) {
+                if (!item || String(item.id).startsWith('playlist:')) continue;
+                if (migratedIds.has(item.id)) continue;
+
+                // Skip items already verified/bound on disk in Pass 1 or Pass 2
+                const pendingPatch = itemPatchById.get(item.id);
+                const alreadyInFolder =
+                  pendingPatch?.storageSource === 'folder' ||
+                  pendingPatch?.savedToFolder === true ||
+                  (item.storageSource === 'folder' && item.savedToFolder === true && item.isOfflineReady);
+                if (alreadyInFolder) continue;
+
+                // Check if this item's blob actually exists in IndexedDB
+                const candidateKeys = [item.localBlobId, item.id, item.videoId].filter(
+                  (k) => k && !String(k).startsWith('folder:')
+                );
+                const hasIdbBlob = candidateKeys.some((k) => idbKeySet.has(k));
+                if (!hasIdbBlob) continue;
+
+                try {
+                  const targetSubDir = await getPlaylistSubfolderHandle(rootDir, pl, {
+                    create: true,
+                  });
+                  if (!targetSubDir) continue;
+                  const patch = await migrateIndexedDbItemToFolder(
+                    item,
+                    { getMediaFile, deleteMediaFile, subFolder: plFolderLabel },
+                    targetSubDir
+                  );
+                  itemPatchById.set(item.id, {
+                    ...patch,
+                    storageBackend: 'folder',
+                    storageSource: 'folder',
+                    savedToFolder: true,
+                    subFolder: plFolderLabel,
+                  });
+                  migratedIds.add(item.id);
+                  migratedCount += 1;
+                } catch (migErr) {
+                  console.warn(
+                    `[IDB -> Folder Auto-Migration] Skipped "${item.title || item.id}":`,
+                    migErr?.message || migErr
+                  );
+                }
+              }
+            }
+          }
+        }
+
         if (itemPatchById.size > 0) {
           setPlaylists((prev) =>
             prev.map((pl) => {
@@ -1094,7 +1178,14 @@ export default function App() {
           );
         }
 
-        if (fuzzySyncedByPlaylist.size > 0 && (showAutoToast || manual)) {
+        if (migratedCount > 0 && (showAutoToast || manual)) {
+          showNotice(
+            `Migrated ${migratedCount} video${
+              migratedCount === 1 ? '' : 's'
+            } from browser storage to Device Folder`,
+            'success'
+          );
+        } else if (fuzzySyncedByPlaylist.size > 0 && (showAutoToast || manual)) {
           const entries = Array.from(fuzzySyncedByPlaylist.entries());
           if (entries.length === 1) {
             const [plName, count] = entries[0];
@@ -1131,7 +1222,7 @@ export default function App() {
           }
         }
 
-        return totalNewBindings;
+        return totalNewBindings + migratedCount;
       } finally {
         externalScanInFlightRef.current = false;
         if (manual) setIsSyncingExternal(false);

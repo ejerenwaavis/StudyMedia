@@ -397,7 +397,8 @@ export class HTML5Adapter extends MediaAdapter {
     let isAudio = isAudioItem(source);
     let storedSubtitles = [];
 
-    // Priority 0: Linked Device Folder on disk (<SanitizedTitle>.mp4 / {videoId}.mp4 + .vtt)
+    // Steps 1–3: Linked Device Folder on disk
+    // (1. exact subFolder+fileName -> 2. playlist subfolder -> 3. root legacy / >=90% fuzzy title match)
     if ((getActiveFolderHandle() || hasConfiguredDeviceFolder()) && (source.id || source.localBlobId)) {
       try {
         const folderRecord = await readMediaFromFolder(
@@ -405,7 +406,10 @@ export class HTML5Adapter extends MediaAdapter {
           null,
           {
             fileName: source.fileName || source.folderFileName,
+            subFolder: source.subFolder || '',
             title: source.title,
+            playlistId: source.playlistId || '',
+            playlistName: source.playlistTitle || '',
           }
         );
         if (this.destroyed) return;
@@ -420,17 +424,29 @@ export class HTML5Adapter extends MediaAdapter {
           srcUrl = this.objectUrl;
         }
       } catch {
-        // Fall through seamlessly to IndexedDB -> R2 -> direct URL
+        // Fall through seamlessly to Step 4: IndexedDB fallback -> R2 -> direct URL
       }
     }
 
-    // Priority 1: Local IndexedDB Blob (0 R2 / network requests!)
-    if (!srcUrl && (source.localBlobId || (source.sourceType === 'local' && !source.r2Key))) {
+    // Step 4: IndexedDB Fallback (Critical — ALWAYS check IndexedDB by localBlobId/id/videoId before reporting missing!)
+    if (!srcUrl && (source.localBlobId || source.id || source.videoId || source.sourceType === 'local')) {
       const isFolderOnlyRef = String(source.localBlobId || '').startsWith('folder:');
+      const candidateKeys = Array.from(
+        new Set(
+          [source.localBlobId, source.id, source.videoId].filter(
+            (k) => k && !String(k).startsWith('folder:')
+          )
+        )
+      );
       try {
-        const record = isFolderOnlyRef
-          ? null
-          : await getMediaFile(source.localBlobId || source.id);
+        let record = null;
+        for (const key of candidateKeys) {
+          const rec = await getMediaFile(key).catch(() => null);
+          if (rec && rec.blob) {
+            record = rec;
+            break;
+          }
+        }
         if (this.destroyed) return;
 
         if (record && record.blob) {
@@ -442,7 +458,10 @@ export class HTML5Adapter extends MediaAdapter {
           }
           this.objectUrl = URL.createObjectURL(record.blob);
           srcUrl = this.objectUrl;
-        } else if (!source.r2Key) {
+        } else if (
+          !source.r2Key &&
+          (source.localBlobId || source.sourceType === 'local')
+        ) {
           this.callbacks.onError({
             code: 'LOCAL_FILE_MISSING',
             message: isFolderOnlyRef
@@ -453,7 +472,7 @@ export class HTML5Adapter extends MediaAdapter {
           return;
         }
       } catch {
-        if (!source.r2Key) {
+        if (!source.r2Key && (source.localBlobId || source.sourceType === 'local')) {
           if (!this.destroyed) {
             this.callbacks.onError({
               code: 'LOCAL_DB_ERROR',

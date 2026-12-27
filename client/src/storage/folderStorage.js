@@ -1,4 +1,5 @@
 import { openDB } from 'idb';
+import { computeTitleSimilarity } from '../utils/titleMatcher';
 
 const FOLDER_DB_NAME = 'StudyMediaFolderDB';
 const FOLDER_DB_VERSION = 1;
@@ -953,8 +954,126 @@ async function collectSubtitlesFromDir(dir, stems = []) {
 }
 
 /**
- * Read a media file (<Sanitized YouTube Title>.mp4, {videoId}.mp4, or fuzzy-bound external filename)
- * plus any matching .vtt captions directly from disk as a zero-copy File/Blob.
+ * Resolve a saved `subFolder` label (e.g. "StudyMedia / 2026" or "2026") to a DirectoryHandle
+ * relative to `rootDir` when available.
+ */
+async function resolveSubFolderFromLabel(rootDir, subFolderLabel) {
+  if (!rootDir || !subFolderLabel) return null;
+  const raw = String(subFolderLabel).trim();
+  if (!raw) return null;
+  const parts = raw
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  // Strip leading root folder name if pathLabel includes it (e.g. "StudyMedia / 2026" -> ["2026"])
+  const startIdx = parts[0].toLowerCase() === String(rootDir.name || '').trim().toLowerCase() ? 1 : 0;
+  const relParts = parts.slice(startIdx);
+  if (relParts.length === 0) return rootDir;
+
+  let cur = rootDir;
+  for (const seg of relParts) {
+    try {
+      cur = await cur.getDirectoryHandle(seg, { create: false });
+    } catch {
+      return null;
+    }
+  }
+  return cur;
+}
+
+/**
+ * Helper to try resolving a media file inside a single DirectoryHandle using exact filename,
+ * sanitized YouTube title stem, or videoId stem.
+ */
+async function probeDirForMedia(dir, { hintFileName, candidateStems, videoId }) {
+  if (!dir) return null;
+
+  if (hintFileName) {
+    try {
+      const fh = await dir.getFileHandle(hintFileName);
+      const file = await fh.getFile();
+      const ext = hintFileName.includes('.')
+        ? hintFileName.split('.').pop().toLowerCase()
+        : 'mp4';
+      registerBoundItemLocation(videoId, {
+        dirHandle: dir,
+        fileHandle: fh,
+        fileName: file.name,
+        ext,
+        sizeBytes: file.size,
+      });
+      return { file, ext, dir };
+    } catch {
+      // fall through to stem patterns
+    }
+  }
+
+  for (const candidateStem of candidateStems) {
+    for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
+      try {
+        const fh = await dir.getFileHandle(`${candidateStem}.${candidateExt}`);
+        const file = await fh.getFile();
+        registerBoundItemLocation(videoId, {
+          dirHandle: dir,
+          fileHandle: fh,
+          fileName: file.name,
+          ext: candidateExt,
+          sizeBytes: file.size,
+        });
+        return { file, ext: candidateExt, dir };
+      } catch {
+        // try next extension
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Scan a directory for a >= 90% fuzzy title match against `title` (used for legacy root fallback).
+ */
+async function probeDirFuzzyMatch(dir, { title, stem, videoId, threshold = 0.9 }) {
+  if (!dir || !title) return null;
+  let best = null;
+  try {
+    for await (const [name, entry] of dir.entries()) {
+      if (entry.kind !== 'file') continue;
+      if (name.toLowerCase().endsWith('.part')) continue;
+      if (!/\.(mp4|mp3|webm|m4a)$/i.test(name)) continue;
+      const score = computeTitleSimilarity(name, title, stem);
+      if (score >= threshold && (!best || score > best.score)) {
+        best = { name, entry, score };
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!best) return null;
+  try {
+    const file = await best.entry.getFile();
+    const ext = best.name.includes('.') ? best.name.split('.').pop().toLowerCase() : 'mp4';
+    registerBoundItemLocation(videoId, {
+      dirHandle: dir,
+      fileHandle: best.entry,
+      fileName: file.name,
+      ext,
+      sizeBytes: file.size,
+    });
+    return { file, ext, dir };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read a media file using strict priority fallback order:
+ * 1. Device Folder (Exact): saved `subFolder` + saved `fileName` (or fast-path bound handle).
+ * 2. Device Folder (Playlist Subfolder): `<SanitizedPlaylistName>/<SanitizedYouTubeTitle>.<ext>`.
+ * 3. Device Folder (Root Legacy): root Study Folder matching saved `fileName`, `videoId`, or >= 90% fuzzy title match.
+ * (Step 4 — IndexedDB fallback — is handled by the caller `HTML5Adapter`.)
  */
 export async function readMediaFromFolder(videoId, handleOverride = null, hints = {}) {
   if (!videoId) return null;
@@ -965,7 +1084,11 @@ export async function readMediaFromFolder(videoId, handleOverride = null, hints 
   let ext = null;
   let resolvedDir = null;
 
-  // 1) Fast path: bound file handle (supports YouTube title filenames, subfolders & fuzzy-matched files!)
+  const hintFileName = hints?.fileName || hints?.folderFileName || bound?.fileName || '';
+  const hintTitleStem = hints?.title ? sanitizeFilename(hints.title, '') : '';
+  const candidateStems = Array.from(new Set([hintTitleStem, stem].filter(Boolean)));
+
+  // Fast path: previously bound file handle
   if (bound && (!handleOverride || handleOverride === bound.dirHandle)) {
     try {
       if (bound.fileHandle) {
@@ -981,77 +1104,82 @@ export async function readMediaFromFolder(videoId, handleOverride = null, hints 
         resolvedDir = bound.dirHandle;
       }
     } catch {
-      // File moved/deleted on disk -> fall through to directory probing
       mediaFile = null;
     }
   }
 
-  // 2) Probe candidate directories (explicit override -> bound dir -> known playlist subfolders -> root folder)
-  if (!mediaFile) {
-    const candidateDirs = [];
-    if (handleOverride) {
-      candidateDirs.push(handleOverride);
-    } else {
-      if (bound?.dirHandle) candidateDirs.push(bound.dirHandle);
-      for (const subDir of knownPlaylistSubfolders.values()) {
-        if (subDir && !candidateDirs.includes(subDir)) candidateDirs.push(subDir);
+  // Step 1: Device Folder (Exact) — saved `subFolder` + saved `fileName`
+  if (!mediaFile && !handleOverride && activeFolderHandle && hints?.subFolder) {
+    const exactDir = await resolveSubFolderFromLabel(activeFolderHandle, hints.subFolder);
+    if (exactDir) {
+      const hit = await probeDirForMedia(exactDir, { hintFileName, candidateStems, videoId });
+      if (hit) {
+        mediaFile = hit.file;
+        ext = hit.ext;
+        resolvedDir = hit.dir;
       }
-      if (activeFolderHandle && !candidateDirs.includes(activeFolderHandle)) {
-        candidateDirs.push(activeFolderHandle);
+    }
+  }
+
+  // Step 2: Device Folder (Playlist Subfolder) — `<SanitizedPlaylistName>/<SanitizedYouTubeTitle>.<ext>`
+  if (!mediaFile) {
+    const playlistCandidateDirs = [];
+    if (handleOverride) {
+      playlistCandidateDirs.push(handleOverride);
+    } else {
+      if (bound?.dirHandle) playlistCandidateDirs.push(bound.dirHandle);
+      if (hints?.playlistId && knownPlaylistSubfolders.has(hints.playlistId)) {
+        const d = knownPlaylistSubfolders.get(hints.playlistId);
+        if (d && !playlistCandidateDirs.includes(d)) playlistCandidateDirs.push(d);
+      }
+      if (activeFolderHandle && hints?.playlistName) {
+        const plSubName = sanitizePlaylistFolderName(hints.playlistName);
+        try {
+          const d = await activeFolderHandle.getDirectoryHandle(plSubName, { create: false });
+          if (d && !playlistCandidateDirs.includes(d)) playlistCandidateDirs.push(d);
+        } catch {
+          // subfolder does not exist yet
+        }
+      }
+      for (const subDir of knownPlaylistSubfolders.values()) {
+        if (subDir && !playlistCandidateDirs.includes(subDir)) playlistCandidateDirs.push(subDir);
       }
     }
 
-    const hintFileName = hints?.fileName || hints?.folderFileName || bound?.fileName || '';
-    const hintTitleStem = hints?.title ? sanitizeFilename(hints.title, '') : '';
-
-    for (const dir of candidateDirs) {
-      if (!dir) continue;
-
-      // Try exact known filename first (e.g. "Trade Explanation AM Session & Hangman PD Array 07-16-2026.mp4")
-      if (hintFileName) {
-        try {
-          const fh = await dir.getFileHandle(hintFileName);
-          mediaFile = await fh.getFile();
-          ext = hintFileName.includes('.')
-            ? hintFileName.split('.').pop().toLowerCase()
-            : 'mp4';
-          resolvedDir = dir;
-          registerBoundItemLocation(videoId, {
-            dirHandle: dir,
-            fileHandle: fh,
-            fileName: mediaFile.name,
-            ext,
-            sizeBytes: mediaFile.size,
-          });
-          break;
-        } catch {
-          // try stem patterns next
-        }
+    for (const dir of playlistCandidateDirs) {
+      const hit = await probeDirForMedia(dir, { hintFileName, candidateStems, videoId });
+      if (hit) {
+        mediaFile = hit.file;
+        ext = hit.ext;
+        resolvedDir = hit.dir;
+        break;
       }
+    }
+  }
 
-      const candidateStems = Array.from(new Set([hintTitleStem, stem].filter(Boolean)));
-      for (const candidateStem of candidateStems) {
-        for (const candidateExt of ['mp4', 'mp3', 'webm', 'm4a']) {
-          try {
-            const fh = await dir.getFileHandle(`${candidateStem}.${candidateExt}`);
-            mediaFile = await fh.getFile();
-            ext = candidateExt;
-            resolvedDir = dir;
-            registerBoundItemLocation(videoId, {
-              dirHandle: dir,
-              fileHandle: fh,
-              fileName: mediaFile.name,
-              ext,
-              sizeBytes: mediaFile.size,
-            });
-            break;
-          } catch {
-            // try next extension
-          }
-        }
-        if (mediaFile) break;
+  // Step 3: Device Folder (Root Legacy) — saved `fileName`, `videoId`, or >= 90% fuzzy title match
+  if (!mediaFile && !handleOverride && activeFolderHandle) {
+    const rootHit = await probeDirForMedia(activeFolderHandle, {
+      hintFileName,
+      candidateStems,
+      videoId,
+    });
+    if (rootHit) {
+      mediaFile = rootHit.file;
+      ext = rootHit.ext;
+      resolvedDir = rootHit.dir;
+    } else if (hints?.title) {
+      const fuzzyHit = await probeDirFuzzyMatch(activeFolderHandle, {
+        title: hints.title,
+        stem,
+        videoId,
+        threshold: 0.9,
+      });
+      if (fuzzyHit) {
+        mediaFile = fuzzyHit.file;
+        ext = fuzzyHit.ext;
+        resolvedDir = fuzzyHit.dir;
       }
-      if (mediaFile) break;
     }
   }
 
@@ -1388,9 +1516,23 @@ export async function migrateIndexedDbItemToFolder(
     }
   }
 
-  const record =
-    (await getMediaFile(oldBlobId).catch(() => null)) ||
-    (item.id !== oldBlobId ? await getMediaFile(item.id).catch(() => null) : null);
+  const candidateIdbKeys = Array.from(
+    new Set(
+      [oldBlobId, item?.id, item?.videoId].filter(
+        (k) => k && !String(k).startsWith('folder:')
+      )
+    )
+  );
+  let record = null;
+  let foundIdbKey = null;
+  for (const key of candidateIdbKeys) {
+    const rec = await getMediaFile(key).catch(() => null);
+    if (rec && rec.blob) {
+      record = rec;
+      foundIdbKey = key;
+      break;
+    }
+  }
 
   if (!record || !record.blob) {
     throw new Error(`Offline file for "${item.title || item.id}" was not found in IndexedDB.`);
@@ -1422,9 +1564,9 @@ export async function migrateIndexedDbItemToFolder(
     }
   }
 
-  // Free browser IndexedDB storage quota now that the file is safely written to disk
-  if (oldBlobId && !String(oldBlobId).startsWith('folder:')) {
-    await deleteMediaFile(oldBlobId).catch(() => {});
+  // Free browser IndexedDB storage quota ONLY after the Device Folder write succeeded
+  if (foundIdbKey && typeof deleteMediaFile === 'function') {
+    await deleteMediaFile(foundIdbKey).catch(() => {});
   }
 
   return {
