@@ -331,7 +331,18 @@ export async function waitForSidecarJob({
     const errMsg = errBody?.error || `Failed to start extraction (HTTP ${startRes.status})`;
     const err = new Error(errMsg);
     if (errBody?.code) err.code = errBody.code;
-    if (startRes.status === 429) err.isRateLimit429 = true;
+    if (startRes.status === 429 || errBody?.code === 'YOUTUBE_RATE_LIMIT') {
+      const headerRetry = Number(startRes.headers.get('retry-after'));
+      const retryAfterSec =
+        Number(errBody?.retryAfterSec) > 0
+          ? Number(errBody.retryAfterSec)
+          : headerRetry > 0
+          ? headerRetry
+          : 600;
+      err.isRateLimit429 = true;
+      err.code = 'YOUTUBE_RATE_LIMIT';
+      err.retryAfterSec = retryAfterSec;
+    }
     if (errBody?.code === 'SIDE_CAR_DRAINING') {
       err.isDraining = true;
       err.isSidecarDisconnect = true;
@@ -421,6 +432,22 @@ export async function waitForSidecarJob({
       throw err;
     }
 
+    if (statusRes.status === 429) {
+      const errBody = await statusRes.json().catch(() => ({}));
+      const headerRetry = Number(statusRes.headers.get('retry-after'));
+      const retryAfterSec =
+        Number(errBody?.retryAfterSec) > 0
+          ? Number(errBody.retryAfterSec)
+          : headerRetry > 0
+          ? headerRetry
+          : 600;
+      const err = new Error(errBody?.error || 'YouTube rate limit hit');
+      err.isRateLimit429 = true;
+      err.code = 'YOUTUBE_RATE_LIMIT';
+      err.retryAfterSec = retryAfterSec;
+      throw err;
+    }
+
     if (statusRes.status === 404) {
       const err = new Error(
         'Extraction job expired or Home Sidecar restarted mid-download. Ready to resume.'
@@ -448,12 +475,17 @@ export async function waitForSidecarJob({
       const rawErr = String(status.error || 'Sidecar extraction failed.');
       const is429 =
         Boolean(status.rateLimited) ||
-        /\[RATE_LIMIT_429\]|HTTP Error 429|429:\s*Too Many Requests|too many requests|rate.?limit/i.test(
+        status.code === 'YOUTUBE_RATE_LIMIT' ||
+        /\[RATE_LIMIT_429\]|HTTP Error 429|429:\s*Too Many Requests|too many requests|rate.?limit|not a bot/i.test(
           rawErr
         );
       const cleanErrMsg = rawErr.replace(/^\[RATE_LIMIT_429\]\s*/i, '').trim();
       const err = new Error(cleanErrMsg || 'Sidecar extraction failed.');
-      if (is429) err.isRateLimit429 = true;
+      if (is429) {
+        err.isRateLimit429 = true;
+        err.code = 'YOUTUBE_RATE_LIMIT';
+        err.retryAfterSec = Number(status.retryAfterSec) > 0 ? Number(status.retryAfterSec) : 600;
+      }
       throw err;
     }
 
@@ -886,6 +918,22 @@ export async function generateDubViaSidecar({
     if (statusRes.status === 401 || statusRes.status === 403) {
       throw new Error('Sidecar rejected API key (401 Unauthorized).');
     }
+    if (statusRes.status === 429) {
+      const errBody = await statusRes.json().catch(() => ({}));
+      const headerRetry = Number(statusRes.headers.get('retry-after'));
+      const retryAfterSec =
+        Number(errBody?.retryAfterSec) > 0
+          ? Number(errBody.retryAfterSec)
+          : headerRetry > 0
+          ? headerRetry
+          : 600;
+      const err = new Error(errBody?.error || 'YouTube rate limit hit');
+      err.isRateLimit429 = true;
+      err.code = 'YOUTUBE_RATE_LIMIT';
+      err.retryAfterSec = retryAfterSec;
+      throw err;
+    }
+
     if (statusRes.status === 404) {
       throw new Error('Dubbing job expired on Home Sidecar. Please retry.');
     }

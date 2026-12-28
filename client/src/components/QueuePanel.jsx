@@ -2376,8 +2376,11 @@ export default function QueuePanel({
                 <span className="flex min-w-0 items-center gap-1.5 font-bold text-amber-300">
                   <Pause className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                   <span className="truncate">
-                    Saved Download Queue ({batchDownload.pendingCount}{' '}
-                    {batchDownload.pendingCount === 1 ? 'item' : 'items'})
+                    {batchDownload.waitingForSignal
+                      ? 'Signal lost — waiting to reconnect...'
+                      : `Saved Download Queue (${batchDownload.pendingCount} ${
+                          batchDownload.pendingCount === 1 ? 'item' : 'items'
+                        })`}
                   </span>
                 </span>
                 <button
@@ -2386,12 +2389,14 @@ export default function QueuePanel({
                   title="Clear saved download queue"
                   className="shrink-0 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[10px] font-semibold text-red-400 hover:bg-red-500/20"
                 >
-                  Clear Queue
+                  {batchDownload.waitingForSignal ? 'Cancel' : 'Clear Queue'}
                 </button>
               </div>
 
               <p className="text-[10px] leading-snug text-zinc-400">
-                {batchDownload.awaitingReconnect
+                {batchDownload.waitingForSignal
+                  ? `Preserved position (${batchDownload.pendingCount} remaining). Checking connection automatically every 15s...`
+                  : batchDownload.awaitingReconnect
                   ? 'Sidecar was offline — your selected items are safely saved and will prompt to resume when back online.'
                   : 'Your download queue is paused and saved on this device.'}
               </p>
@@ -2402,16 +2407,30 @@ export default function QueuePanel({
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-black transition hover:bg-emerald-400"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
-                Resume Queue ({batchDownload.pendingCount})
+                {batchDownload.waitingForSignal
+                  ? 'Resume Now'
+                  : `Resume Queue (${batchDownload.pendingCount})`}
               </button>
             </div>
           )}
 
           {/* Unified Sticky Active 2-Lane Sidecar Queue Progress Bar */}
           {batchDownload && batchDownload.isRunning && (
-            <div className="space-y-1.5 rounded-xl border border-emerald-500/40 bg-obsidian-950/95 p-2.5 shadow-lg">
+            <div
+              className={`space-y-1.5 rounded-xl border bg-obsidian-950/95 p-2.5 shadow-lg ${
+                batchDownload.status === 'rate_limited' || batchDownload.isRateLimited
+                  ? 'border-amber-500/50'
+                  : 'border-emerald-500/40'
+              }`}
+            >
               <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="flex min-w-0 items-center gap-1.5 font-semibold text-emerald-300">
+                <span
+                  className={`flex min-w-0 items-center gap-1.5 font-semibold ${
+                    batchDownload.status === 'rate_limited' || batchDownload.isRateLimited
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                  }`}
+                >
                   {batchDownload.status === 'paused' ? (
                     <Pause className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                   ) : (

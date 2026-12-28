@@ -79,6 +79,8 @@ function isUnfinishedStatus(status) {
     status === 'downloading' ||
     status === 'cooldown' ||
     status === 'backoff' ||
+    status === 'rate_limited' ||
+    status === 'waiting_for_signal' ||
     status === 'staged' ||
     status === 'saving' ||
     status === 'paused' ||
@@ -392,7 +394,11 @@ export class UnifiedSidecarQueue {
     const failed = this.queue.filter((e) => e.status === 'error').length;
     const unfinished = snapshot.filter((e) => isUnfinishedStatus(e.status));
     const fetching = snapshot.find(
-      (e) => e.status === 'downloading' || e.status === 'cooldown' || e.status === 'backoff'
+      (e) =>
+        e.status === 'downloading' ||
+        e.status === 'cooldown' ||
+        e.status === 'backoff' ||
+        e.status === 'rate_limited'
     );
     const saving = snapshot.find((e) => e.status === 'saving');
     const stagedWaiting = snapshot.filter((e) => e.status === 'staged').length;
@@ -435,8 +441,10 @@ export class UnifiedSidecarQueue {
         isRunning: true,
         isPaused: this.paused,
         awaitingReconnect: false,
+        waitingForSignal: Boolean(this.waitingForSignal),
         pacingMode: activePacingMode,
         isCooldown: fetching?.status === 'cooldown',
+        isRateLimited: fetching?.status === 'rate_limited',
         isFinalizing: Boolean(saving?.progress?.finalizing),
         pendingCount: unfinished.length,
         playlistId: current.playlistId || null,
@@ -478,9 +486,10 @@ export class UnifiedSidecarQueue {
         isRunning: false,
         isPaused: true,
         awaitingReconnect: Boolean(this.awaitingReconnect),
+        waitingForSignal: Boolean(this.waitingForSignal),
         pendingCount: unfinished.length,
         playlistId: current?.playlistId || null,
-        status: 'paused',
+        status: this.waitingForSignal ? 'waiting_for_signal' : 'paused',
         currentIndex: completed + 1,
         total: Math.max(unfinished.length, total),
         completed,
@@ -512,6 +521,7 @@ export class UnifiedSidecarQueue {
   }
 
   pause() {
+    this._clearSignalWatch();
     if (this.running) {
       this.paused = true;
       this._persistQueue();
@@ -642,6 +652,7 @@ export class UnifiedSidecarQueue {
    * Explicitly clear/empty the entire saved download queue (only triggered when user chooses Clear Queue).
    */
   clearQueue() {
+    this._clearSignalWatch();
     this.clearAllRequested = true;
     this.paused = false;
     this.awaitingReconnect = false;
@@ -662,6 +673,7 @@ export class UnifiedSidecarQueue {
   }
 
   cancel() {
+    this._clearSignalWatch();
     this.clearQueue();
   }
 
@@ -1127,11 +1139,68 @@ export class UnifiedSidecarQueue {
     return pausedCount;
   }
 
+  _clearSignalWatch() {
+    if (this._signalPollTimer) {
+      clearInterval(this._signalPollTimer);
+      this._signalPollTimer = null;
+    }
+    if (this._onlineListener && typeof window !== 'undefined') {
+      window.removeEventListener('online', this._onlineListener);
+      this._onlineListener = null;
+    }
+    this.waitingForSignal = false;
+  }
+
+  _startSignalWatch() {
+    if (this._signalPollTimer || typeof window === 'undefined') return;
+    this.waitingForSignal = true;
+
+    const tryReconnect = async () => {
+      if (!this.waitingForSignal || this.clearAllRequested || this.getPendingCount() === 0) {
+        this._clearSignalWatch();
+        return;
+      }
+      if (this.running) return;
+      const cfg = this.callbacks.getSidecarConfig?.() || {};
+      const probe = await checkSidecarHealth(cfg.sidecarUrl, cfg.sidecarApiKey, 5000).catch(
+        () => ({ ok: false })
+      );
+      if (probe?.ok && this.waitingForSignal && !this.running) {
+        this._clearSignalWatch();
+        this.callbacks.onToast?.('Signal restored — resuming download queue...', 'success');
+        this.resumeQueue();
+      }
+    };
+
+    this._onlineListener = () => {
+      tryReconnect();
+    };
+    window.addEventListener('online', this._onlineListener);
+    this._signalPollTimer = setInterval(tryReconnect, 15_000);
+  }
+
   _handleSidecarDisconnect(entry, err) {
     if (this.disconnectedPause) return;
     if (entry && entry.status !== 'error') entry.status = 'paused';
     entry && (entry.retryable = true);
     const savedCount = this._pauseAllUnfinishedForDisconnect(err?.message || null);
+    const isSignalLoss =
+      Boolean(err?.code === 'NETWORK_INTERRUPTED') ||
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      /failed to fetch|network|connection dropped|timed out|abort/i.test(String(err?.message || ''));
+
+    if (isSignalLoss && !err?.isDraining) {
+      this._startSignalWatch();
+      this._emit();
+      this.callbacks.onToast?.(
+        `Signal lost — waiting to reconnect (${savedCount} item${
+          savedCount === 1 ? '' : 's'
+        } preserved)...`,
+        'info'
+      );
+      return;
+    }
+
     const message = err?.isDraining
       ? `Home Sidecar is restarting for maintenance — saved ${savedCount} item${
           savedCount === 1 ? '' : 's'
@@ -1468,18 +1537,22 @@ export class UnifiedSidecarQueue {
 
             const is429 =
               Boolean(err?.isRateLimit429) ||
-              /429|too many requests|rate.?limit/i.test(String(err?.message || ''));
+              err?.code === 'YOUTUBE_RATE_LIMIT' ||
+              /429|too many requests|rate.?limit|not a bot/i.test(String(err?.message || ''));
 
-            if (is429 && retry429Count < MAX_429_RETRIES_PER_ITEM) {
+            if (is429) {
               retry429Count += 1;
+              const cooldownSec =
+                Number(err?.retryAfterSec) > 0 ? Number(err.retryAfterSec) : 600;
               const finishedBackoff = await this._runCountdown({
-                totalSeconds: BACKOFF_429_SEC,
+                totalSeconds: cooldownSec,
                 signal,
                 onTick: (secLeft) => {
-                  entry.status = 'backoff';
+                  entry.status = 'rate_limited';
+                  const formatted = formatCooldownSeconds(secLeft);
                   entry.progress = {
-                    phase: `YouTube 429 rate-limit backoff — retrying in ${secLeft}s`,
-                    pct: Math.round(((BACKOFF_429_SEC - secLeft) / BACKOFF_429_SEC) * 100),
+                    phase: `YouTube rate limit hit — cooling down for ${formatted}...`,
+                    pct: Math.round(((cooldownSec - secLeft) / cooldownSec) * 100),
                     speed: null,
                     eta: null,
                     receivedBytes: 0,

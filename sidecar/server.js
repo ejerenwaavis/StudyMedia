@@ -120,6 +120,7 @@ app.use(
       'Content-Range',
       'Accept-Ranges',
       'Content-Disposition',
+      'Retry-After',
       'X-Media-Resolution',
       'X-Media-Title',
       'X-Sidecar-Cache',
@@ -230,6 +231,9 @@ function requireAdminKey(req, res, next) {
 // Cache HITs completely bypass this queue and stream immediately from SIDECAR_CACHE_DIR.
 const globalYtDlpQueue = [];
 let globalYtDlpRunning = false;
+// In-flight deduplication map: `${videoId}_${format}_${quality}` -> job
+// Prevents spawning duplicate yt-dlp jobs when a client disconnects & reconnects mid-download.
+const inFlightDownloads = new Map();
 
 function pumpGlobalYtDlpQueue() {
   if (globalYtDlpRunning) return;
@@ -1160,12 +1164,21 @@ function startExtractionJob({
     if (job.jobReleased) return;
     job.jobReleased = true;
     activeJobs = Math.max(0, activeJobs - 1);
+    if (job._cacheKey && inFlightDownloads.get(job._cacheKey) === job) {
+      inFlightDownloads.delete(job._cacheKey);
+    }
     if (typeof job._onGlobalQueueDone === 'function') {
       const doneCb = job._onGlobalQueueDone;
       job._onGlobalQueueDone = null;
       doneCb();
     }
   };
+
+  if (videoId) {
+    const cacheKey = buildCacheKey(videoId, ext, safeQuality);
+    job._cacheKey = cacheKey;
+    inFlightDownloads.set(cacheKey, job);
+  }
 
   jobs.set(jobId, job);
   activeJobs += 1;
@@ -1270,7 +1283,7 @@ function startExtractionJob({
             : `yt-dlp exited with code ${code}`);
 
         const is429 =
-          /HTTP Error 429|429:\s*Too Many Requests|too many requests|rate.?limit|confirm you.?re not a bot/i.test(
+          /HTTP Error 429|429:\s*Too Many Requests|\b429\b|too many requests|rate.?limit|sign in to confirm you['’]re not a bot/i.test(
             `${combinedErr} ${detail}`
           );
 
@@ -1662,7 +1675,7 @@ app.post('/extract/start', requireApiKey, (req, res) => {
   const cleanQuality = normalizeQuality(quality);
   const videoId = extractYouTubeVideoId(url);
 
-  // Cache-first check (bypassed ONLY when wantsForce && valid admin key)
+  // Cache-first check & in-flight deduplication (bypassed ONLY when wantsForce && valid admin key)
   if (!wantsForce) {
     const cachedHit = lookupCacheEntry({
       videoId,
@@ -1684,11 +1697,39 @@ app.post('/extract/start', requireApiKey, (req, res) => {
         sanitizedTitle: hitJob.sanitizedTitle,
       });
     }
+
+    if (videoId) {
+      const inflightKey = buildCacheKey(videoId, cleanFormat, cleanQuality);
+      const existingInFlight = inFlightDownloads.get(inflightKey);
+      if (
+        existingInFlight &&
+        existingInFlight.state !== 'error' &&
+        existingInFlight.state !== 'cancelled'
+      ) {
+        res.setHeader('X-Sidecar-Cache', existingInFlight.state === 'ready' ? 'HIT' : 'MISS');
+        return res.status(202).json({
+          jobId: existingInFlight.id,
+          state: existingInFlight.state,
+          percent: existingInFlight.percent,
+          phase: existingInFlight.phase,
+          quality: existingInFlight.quality,
+          deduplicated: true,
+          cacheHit: existingInFlight.state === 'ready',
+          title: existingInFlight.title || null,
+          sanitizedTitle: existingInFlight.sanitizedTitle || null,
+        });
+      }
+    }
   }
 
   const ip = getClientIp(req);
   if (!checkExtractRateLimit(ip)) {
-    return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
+    res.setHeader('Retry-After', '600');
+    return res.status(429).json({
+      error: 'YouTube rate limit hit',
+      code: 'YOUTUBE_RATE_LIMIT',
+      retryAfterSec: 600,
+    });
   }
 
   const job = startExtractionJob({
@@ -1722,6 +1763,18 @@ app.get('/extract/status/:jobId', requireApiKey, (req, res) => {
   }
 
   res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
+  if (job.state === 'error' && job.rateLimited) {
+    res.setHeader('Retry-After', '600');
+    return res.status(429).json({
+      error: 'YouTube rate limit hit',
+      code: 'YOUTUBE_RATE_LIMIT',
+      retryAfterSec: 600,
+      jobId: job.id,
+      state: 'error',
+      rateLimited: true,
+    });
+  }
+
   return res.json({
     jobId: job.id,
     state: job.state,

@@ -735,6 +735,7 @@ export async function saveStreamToFolder(
         const netErr = new Error(
           pipeErr?.message || 'Connection dropped while streaming file to Device Folder.'
         );
+        netErr.code = 'NETWORK_INTERRUPTED';
         netErr.isSidecarDisconnect = true;
         throw netErr;
       }
@@ -757,6 +758,7 @@ export async function saveStreamToFolder(
               throw abortErr;
             }
             const netErr = new Error('Connection dropped while saving file from Home Sidecar.');
+            netErr.code = 'NETWORK_INTERRUPTED';
             netErr.isSidecarDisconnect = true;
             throw netErr;
           }
@@ -792,9 +794,20 @@ export async function saveStreamToFolder(
       });
 
       try {
+        // Verify stream integrity BEFORE calling writable.close() so truncated files never commit!
+        if (bytesWritten <= 0 || (expected > 0 && bytesWritten < expected)) {
+          const truncErr = new Error(
+            `Incomplete download (${bytesWritten} of ${expected} bytes). Discarded corrupted file.`
+          );
+          truncErr.code = 'NETWORK_INTERRUPTED';
+          truncErr.isIntegrityError = true;
+          truncErr.isSidecarDisconnect = true;
+          throw truncErr;
+        }
         await writable.close();
         closed = true;
       } catch (closeErr) {
+        if (closeErr?.code === 'NETWORK_INTERRUPTED') throw closeErr;
         closed = true;
         const err = new Error(closeErr?.message || 'Could not finalize file in Device Folder.');
         err.isFolderWriteError = true;
@@ -804,14 +817,20 @@ export async function saveStreamToFolder(
 
     if (bytesWritten <= 0) {
       const err = new Error('Downloaded file was empty (0 bytes).');
+      err.code = 'NETWORK_INTERRUPTED';
       err.isIntegrityError = true;
+      err.isSidecarDisconnect = true;
       throw err;
     }
     if (expected > 0 && bytesWritten !== expected) {
+      await removeEntryQuietly(dir, partName);
+      await removeEntryQuietly(dir, finalName);
       const err = new Error(
         `Incomplete download (${bytesWritten} of ${expected} bytes). Discarded corrupted file.`
       );
+      err.code = 'NETWORK_INTERRUPTED';
       err.isIntegrityError = true;
+      err.isSidecarDisconnect = true;
       throw err;
     }
 
@@ -897,6 +916,9 @@ export async function saveStreamToFolder(
     };
   } catch (err) {
     await discardPart();
+    if (err?.code === 'NETWORK_INTERRUPTED' || err?.isIntegrityError) {
+      await removeEntryQuietly(dir, finalName);
+    }
     throw err;
   } finally {
     if (signal && typeof signal.removeEventListener === 'function') {
