@@ -834,14 +834,16 @@ function buildYtDlpArgs(
     ];
   }
 
-  // Single primary/original audio stream + best video merged cleanly via ffmpeg
-  // (prefers original non-dubbed audio track when YouTube offers multiple dubbed tracks, with zero extra probes)
+  // Prefer native MP4-compatible codecs (H.264 video + M4A/AAC audio) to prevent 1.5–2s audio desync
+  // on merged YouTube VODs, while preserving the single primary/original audio stream default.
+  const heightFilter =
+    safeQuality === '720p' ? '[height<=720]' : safeQuality === '1080p' ? '[height<=1080]' : '';
   const formatSelector =
-    safeQuality === '720p'
-      ? 'bv*[height<=720]+ba[format_note*=original][ext=m4a]/bv*[height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]'
-      : safeQuality === '1080p'
-      ? 'bv*[height<=1080]+ba[format_note*=original][ext=m4a]/bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]'
-      : 'bv*+ba[format_note*=original][ext=m4a]/bv*+ba[ext=m4a]/bv*+ba/b';
+    `bestvideo[vcodec^=avc1]${heightFilter}+bestaudio[acodec^=mp4a][format_note*=original]` +
+    `/bestvideo[vcodec^=avc1]${heightFilter}+bestaudio[acodec^=mp4a]` +
+    `/bestvideo${heightFilter}+bestaudio[format_note*=original]` +
+    `/bestvideo${heightFilter}+bestaudio` +
+    `/best${heightFilter}/best`;
 
   // Only fetch secondary language tracks when explicitly requested via includeDubs / dubLanguage
   const cleanDubLang =
@@ -871,6 +873,8 @@ function buildYtDlpArgs(
     formatSelector,
     '--merge-output-format',
     'mp4',
+    '--postprocessor-args',
+    'Merger+ffmpeg:-fflags +genpts -avoid_negative_ts make_zero -movflags +faststart',
     ...subtitleArgs,
     '-o',
     outTemplate,
