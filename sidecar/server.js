@@ -17,6 +17,7 @@ app.disable('x-powered-by');
 const PORT = Number(process.env.PORT) || 4848;
 const HOST = process.env.HOST || '127.0.0.1';
 const API_KEY = (process.env.API_KEY || '').trim();
+const SIDECAR_ADMIN_KEY = (process.env.SIDECAR_ADMIN_KEY || API_KEY || '').trim();
 const YT_DLP_BIN = (process.env.YT_DLP_PATH || 'yt-dlp').trim();
 const FFMPEG_LOCATION = (process.env.FFMPEG_PATH || '').trim();
 const KOKORO_MODEL_DIR = (process.env.KOKORO_MODEL_DIR || path.join(__dirname, 'models')).trim();
@@ -112,8 +113,8 @@ app.use(
       if (!origin || EFFECTIVE_ORIGINS.includes(origin)) return cb(null, true);
       return cb(new Error('CORS_BLOCKED'));
     },
-    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-api-key', 'Range'],
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'x-api-key', 'x-sidecar-admin-key', 'Range'],
     exposedHeaders: [
       'Content-Length',
       'Content-Range',
@@ -210,6 +211,47 @@ function requireApiKey(req, res, next) {
 
   authFailMap.delete(ip);
   next();
+}
+
+function hasValidAdminKey(req) {
+  const provided = (req.headers['x-sidecar-admin-key'] || '').toString().trim();
+  return Boolean(SIDECAR_ADMIN_KEY && provided && safeKeyEquals(provided, SIDECAR_ADMIN_KEY));
+}
+
+// Enforce Admin key for Sidecar Library management & forced re-downloads (returns 403 Forbidden)
+function requireAdminKey(req, res, next) {
+  if (!hasValidAdminKey(req)) {
+    return res.status(403).json({ error: 'Forbidden: valid x-sidecar-admin-key required.' });
+  }
+  next();
+}
+
+// Global 1-at-a-time FIFO queue for cache-miss yt-dlp extractions across all users.
+// Cache HITs completely bypass this queue and stream immediately from SIDECAR_CACHE_DIR.
+const globalYtDlpQueue = [];
+let globalYtDlpRunning = false;
+
+function pumpGlobalYtDlpQueue() {
+  if (globalYtDlpRunning) return;
+  while (globalYtDlpQueue.length > 0) {
+    const entry = globalYtDlpQueue.shift();
+    if (!entry || entry.job.state === 'cancelled') continue;
+    globalYtDlpRunning = true;
+    entry.start(() => {
+      globalYtDlpRunning = false;
+      pumpGlobalYtDlpQueue();
+    });
+    return;
+  }
+}
+
+function enqueueGlobalYtDlp(job, startFn) {
+  globalYtDlpQueue.push({ job, start: startFn });
+  if (globalYtDlpRunning) {
+    job.phase = `Queued on Home Sidecar (#${globalYtDlpQueue.length})...`;
+    job.updatedAt = Date.now();
+  }
+  pumpGlobalYtDlpQueue();
 }
 
 // Strict YouTube URL validation (scheme + exact host allowlist + no whitespace/control chars)
@@ -1042,21 +1084,39 @@ function startExtractionJob({
   quality = 'max',
   includeDubs = false,
   dubLanguage = '',
+  force = false,
 }) {
   const isAudio = format === 'mp3';
   const ext = isAudio ? 'mp3' : 'mp4';
   const safeQuality = normalizeQuality(quality);
   const videoId = extractYouTubeVideoId(url);
 
-  // Cache-First Lookup: serve directly from persistent PC SSD cache with ZERO YouTube requests!
-  const cached = lookupCacheEntry({
-    videoId,
-    format: ext,
-    quality: safeQuality,
-    title: titleHint,
-  });
-  if (cached) {
-    return createCacheHitJob(cached, { url });
+  if (force && videoId) {
+    const exactKey = buildCacheKey(videoId, ext, safeQuality);
+    const existing = cacheIndex[exactKey];
+    if (existing) {
+      if (existing.filePath) {
+        try {
+          if (fs.existsSync(existing.filePath)) fs.unlinkSync(existing.filePath);
+        } catch {
+          // ignore ENOENT
+        }
+      }
+      delete cacheIndex[exactKey];
+      saveCacheIndex();
+      console.log(`[Cache] Force re-download cleared cached entry ${exactKey}`);
+    }
+  } else {
+    // Cache-First Lookup: serve directly from persistent PC SSD cache with ZERO YouTube requests!
+    const cached = lookupCacheEntry({
+      videoId,
+      format: ext,
+      quality: safeQuality,
+      title: titleHint,
+    });
+    if (cached) {
+      return createCacheHitJob(cached, { url });
+    }
   }
 
   const jobId = crypto.randomBytes(8).toString('hex');
@@ -1100,6 +1160,11 @@ function startExtractionJob({
     if (job.jobReleased) return;
     job.jobReleased = true;
     activeJobs = Math.max(0, activeJobs - 1);
+    if (typeof job._onGlobalQueueDone === 'function') {
+      const doneCb = job._onGlobalQueueDone;
+      job._onGlobalQueueDone = null;
+      doneCb();
+    }
   };
 
   jobs.set(jobId, job);
@@ -1300,9 +1365,17 @@ function startExtractionJob({
     });
   };
 
-  // Single-language default: never probe multi-language/dub tracks unless explicitly requested
+  // Single-language default: never probe multi-language/dub tracks unless explicitly requested.
+  // Route cache misses through the global 1-at-a-time FIFO queue so concurrent users never hit YouTube in parallel.
   const wantExplicitLanguagePass = Boolean(!isAudio && (includeDubs || dubLanguage));
-  launchAttempt(wantExplicitLanguagePass);
+  enqueueGlobalYtDlp(job, (done) => {
+    if (job.state === 'cancelled' || job.state === 'error') {
+      done();
+      return;
+    }
+    job._onGlobalQueueDone = done;
+    launchAttempt(wantExplicitLanguagePass);
+  });
 
   return job;
 }
@@ -1566,9 +1639,15 @@ app.post('/extract/start', requireApiKey, (req, res) => {
     quality = 'max',
     includeDubs = false,
     dubLanguage = '',
+    force = false,
   } = req.body || {};
   if (!isValidYouTubeUrl(url)) {
     return res.status(400).json({ error: 'Invalid YouTube URL' });
+  }
+
+  const wantsForce = Boolean(force || String(req.query.force || '').toLowerCase() === 'true');
+  if (wantsForce && !hasValidAdminKey(req)) {
+    return res.status(403).json({ error: 'Forbidden: admin key required for force re-download.' });
   }
 
   if (countStagedJobs() >= MAX_STAGED_JOBS) {
@@ -1583,37 +1662,33 @@ app.post('/extract/start', requireApiKey, (req, res) => {
   const cleanQuality = normalizeQuality(quality);
   const videoId = extractYouTubeVideoId(url);
 
-  // Cache-first check before touching rate limiters or activeJobs!
-  const cachedHit = lookupCacheEntry({
-    videoId,
-    format: cleanFormat,
-    quality: cleanQuality,
-    title,
-  });
-  if (cachedHit) {
-    const hitJob = createCacheHitJob(cachedHit, { url });
-    res.setHeader('X-Sidecar-Cache', 'HIT');
-    return res.status(202).json({
-      jobId: hitJob.id,
-      state: hitJob.state,
-      percent: hitJob.percent,
-      phase: hitJob.phase,
-      quality: hitJob.quality,
-      cacheHit: true,
-      title: hitJob.title,
-      sanitizedTitle: hitJob.sanitizedTitle,
+  // Cache-first check (bypassed ONLY when wantsForce && valid admin key)
+  if (!wantsForce) {
+    const cachedHit = lookupCacheEntry({
+      videoId,
+      format: cleanFormat,
+      quality: cleanQuality,
+      title,
     });
+    if (cachedHit) {
+      const hitJob = createCacheHitJob(cachedHit, { url });
+      res.setHeader('X-Sidecar-Cache', 'HIT');
+      return res.status(202).json({
+        jobId: hitJob.id,
+        state: hitJob.state,
+        percent: hitJob.percent,
+        phase: hitJob.phase,
+        quality: hitJob.quality,
+        cacheHit: true,
+        title: hitJob.title,
+        sanitizedTitle: hitJob.sanitizedTitle,
+      });
+    }
   }
 
   const ip = getClientIp(req);
   if (!checkExtractRateLimit(ip)) {
     return res.status(429).json({ error: 'Extraction rate limit exceeded. Wait a few minutes.' });
-  }
-
-  if (activeJobs >= MAX_CONCURRENT_JOBS) {
-    return res
-      .status(503)
-      .json({ error: 'Sidecar is busy with another extraction. Retry shortly.' });
   }
 
   const job = startExtractionJob({
@@ -1623,6 +1698,7 @@ app.post('/extract/start', requireApiKey, (req, res) => {
     quality: cleanQuality,
     includeDubs: Boolean(includeDubs),
     dubLanguage: String(dubLanguage || ''),
+    force: wantsForce,
   });
 
   res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
@@ -2730,6 +2806,124 @@ app.get('/dub/queue/download/:queueId', requireApiKey, (req, res) => {
     if (!res.headersSent) res.status(500).json({ error: 'Failed to stream queued dub MP3' });
   });
   stream.pipe(res);
+});
+
+// =========================================================================
+// Admin-Only Sidecar SSD Library Management API (x-sidecar-admin-key)
+// =========================================================================
+
+app.get('/api/cache', requireAdminKey, (req, res) => {
+  let pruned = false;
+  let totalBytes = 0;
+  const items = [];
+
+  for (const [key, entry] of Object.entries(cacheIndex)) {
+    if (!entry || !entry.filePath || !fs.existsSync(entry.filePath)) {
+      delete cacheIndex[key];
+      pruned = true;
+      continue;
+    }
+    let statSize = Number(entry.fileSize) || 0;
+    try {
+      statSize = fs.statSync(entry.filePath).size;
+    } catch {
+      delete cacheIndex[key];
+      pruned = true;
+      continue;
+    }
+    totalBytes += statSize;
+    items.push({
+      key,
+      videoId: entry.videoId,
+      title: entry.title || entry.sanitizedTitle || entry.videoId,
+      sanitizedTitle: entry.sanitizedTitle || sanitizeFilename(entry.title || entry.videoId),
+      format: entry.format || 'mp4',
+      quality: entry.quality || 'max',
+      fileName: path.basename(entry.filePath),
+      fileSize: statSize,
+      createdAt: Number(entry.createdAt) || 0,
+      lastAccessedAt: Number(entry.lastAccessedAt) || 0,
+    });
+  }
+
+  if (pruned) saveCacheIndex();
+  items.sort((a, b) => (b.lastAccessedAt || 0) - (a.lastAccessedAt || 0));
+
+  return res.json({
+    totalBytes,
+    maxBytes: SIDECAR_CACHE_MAX_BYTES,
+    maxGb: SIDECAR_CACHE_MAX_GB,
+    count: items.length,
+    items,
+  });
+});
+
+app.delete('/api/cache/:key', requireAdminKey, (req, res) => {
+  const key = decodeURIComponent(req.params.key || '').trim();
+  const entry = cacheIndex[key];
+  if (!entry) {
+    return res.status(404).json({ error: 'Cache entry not found.' });
+  }
+  if (entry.filePath) {
+    try {
+      fs.unlinkSync(entry.filePath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        console.warn(`[Cache] Could not delete ${entry.filePath}: ${err.message}`);
+      }
+    }
+  }
+  delete cacheIndex[key];
+  saveCacheIndex();
+  return res.json({ ok: true, deletedKey: key });
+});
+
+app.patch('/api/cache/:key', requireAdminKey, (req, res) => {
+  const key = decodeURIComponent(req.params.key || '').trim();
+  const entry = cacheIndex[key];
+  if (!entry) {
+    return res.status(404).json({ error: 'Cache entry not found.' });
+  }
+  const rawTitle = String(req.body?.title || '').trim();
+  if (!rawTitle) {
+    return res.status(400).json({ error: 'Title is required.' });
+  }
+  const nextSanitized = sanitizeFilename(rawTitle, entry.videoId || 'StudyMedia Lecture');
+  const ext = entry.format === 'mp3' ? 'mp3' : 'mp4';
+  const nextFileName = `${entry.videoId}_${ext}_${entry.quality || 'max'}_${nextSanitized}.${ext}`;
+  const nextFilePath = path.join(CACHE_DIR, nextFileName);
+
+  if (entry.filePath && entry.filePath !== nextFilePath && fs.existsSync(entry.filePath)) {
+    try {
+      fs.renameSync(entry.filePath, nextFilePath);
+    } catch (err) {
+      return res.status(500).json({ error: `Failed to rename cached file: ${err.message}` });
+    }
+  }
+
+  entry.title = rawTitle;
+  entry.sanitizedTitle = nextSanitized;
+  entry.filePath = nextFilePath;
+  entry.fileName = nextFileName;
+  entry.lastAccessedAt = Date.now();
+  cacheIndex[key] = entry;
+  saveCacheIndex();
+
+  return res.json({
+    ok: true,
+    item: {
+      key,
+      videoId: entry.videoId,
+      title: entry.title,
+      sanitizedTitle: entry.sanitizedTitle,
+      format: entry.format,
+      quality: entry.quality,
+      fileName: entry.fileName,
+      fileSize: entry.fileSize,
+      createdAt: entry.createdAt,
+      lastAccessedAt: entry.lastAccessedAt,
+    },
+  });
 });
 
 // Reject all unknown routes cleanly

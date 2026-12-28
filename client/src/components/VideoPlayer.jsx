@@ -116,6 +116,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
   const stageRef = useRef(null);
   const controllerRef = useRef(null);
   const replaceInputRef = useRef(null);
+  const lastTapRef = useRef({ time: 0, zone: null });
+  const seekFeedbackTimerRef = useRef(null);
+  const [seekFeedback, setSeekFeedback] = useState(null); // null | { zone: 'left'|'right', amount: number }
 
   const [playerState, setPlayerState] = useState('paused');
   const [currentTime, setCurrentTime] = useState(initialTime || 0);
@@ -307,6 +310,51 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onActivity: () => showHud(3500),
     resetKey: `${source?.id || ''}|${isFullscreen}|${audioOnlyMode}`,
   });
+
+  // Double-tap left/right third seek handler (300ms window, accumulates consecutive rapid taps)
+  const handleOverlayPointerUp = useCallback((e) => {
+    if (!overlayRef.current || audioOnlyMode || playerError || interactMode) return;
+    const rect = overlayRef.current.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
+    // Ignore taps in the bottom control bar region
+    if ((isFullscreen || theaterMode) && relY > rect.height - 96) return;
+
+    const zone =
+      relX < rect.width * 0.33 ? 'left' : relX > rect.width * 0.67 ? 'right' : 'center';
+    if (zone === 'center') {
+      lastTapRef.current = { time: 0, zone: null };
+      return;
+    }
+
+    const now = Date.now();
+    const prev = lastTapRef.current;
+    if (prev.zone === zone && now - prev.time <= 300) {
+      const delta = zone === 'left' ? -15 : 15;
+      const cur = controllerRef.current?.getCurrentTime?.() ?? currentTime;
+      const dur = controllerRef.current?.getDuration?.() ?? duration;
+      const nextTime =
+        delta < 0
+          ? Math.max(0, cur + delta)
+          : dur > 0
+          ? Math.min(dur, cur + delta)
+          : cur + delta;
+      controllerRef.current?.seekTo?.(nextTime);
+      setCurrentTime(nextTime);
+      lastTapRef.current = { time: now, zone };
+
+      setSeekFeedback((prevFb) => ({
+        zone,
+        amount: prevFb && prevFb.zone === zone ? prevFb.amount + 15 : 15,
+      }));
+      clearTimeout(seekFeedbackTimerRef.current);
+      seekFeedbackTimerRef.current = setTimeout(() => setSeekFeedback(null), 600);
+      showHud(3500);
+    } else {
+      lastTapRef.current = { time: now, zone };
+    }
+  }, [audioOnlyMode, playerError, interactMode, isFullscreen, theaterMode, currentTime, duration, showHud]);
 
   // Reset interactMode when switching tracks or entering audio-only mode
   useEffect(() => {
@@ -655,7 +703,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
           showHud(3500);
         }
       }}
-      className={`overflow-hidden bg-black shadow-2xl transition-all duration-300 ${
+      className={`touch-manipulation select-none overflow-hidden bg-black shadow-2xl transition-all duration-300 ${
         isCssFullscreen
           ? 'fixed inset-0 z-50 h-[100dvh] w-screen rounded-none border-0'
           : isNativeFullscreen
@@ -688,6 +736,7 @@ const VideoPlayer = forwardRef(function VideoPlayer(
       {showFloatingHud && (
         <div
           ref={overlayRef}
+          onPointerUp={handleOverlayPointerUp}
           style={{ touchAction: 'none' }}
           className={`group absolute inset-0 z-10 flex items-center justify-center transition-colors ${
             interactMode
@@ -709,6 +758,19 @@ const VideoPlayer = forwardRef(function VideoPlayer(
               }`}
             >
               {isPlaying ? <Pause className="h-7 w-7" /> : <Play className="ml-1 h-7 w-7" />}
+            </div>
+          )}
+
+          {/* Non-blocking Double-Tap Seek Feedback Badge (fades after 600ms) */}
+          {seekFeedback && (
+            <div
+              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 rounded-full bg-black/70 px-4 py-2 text-sm font-bold text-white shadow-xl ring-1 ring-white/15 backdrop-blur-md transition-opacity duration-200 ${
+                seekFeedback.zone === 'left' ? 'left-6 sm:left-10' : 'right-6 sm:right-10'
+              }`}
+            >
+              {seekFeedback.zone === 'left'
+                ? `⏪ -${seekFeedback.amount}s`
+                : `+${seekFeedback.amount}s ⏩`}
             </div>
           )}
         </div>

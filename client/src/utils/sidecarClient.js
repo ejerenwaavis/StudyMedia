@@ -73,6 +73,7 @@ export function loadSidecarConfig() {
       return {
         sidecarUrl: '',
         sidecarApiKey: '',
+        sidecarAdminKey: '',
         fallbackConverterUrl: DEFAULT_FALLBACK_CONVERTER_URL,
       };
     }
@@ -80,6 +81,7 @@ export function loadSidecarConfig() {
     return {
       sidecarUrl: parsed?.sidecarUrl ?? parsed?.url ?? '',
       sidecarApiKey: parsed?.sidecarApiKey ?? parsed?.apiKey ?? '',
+      sidecarAdminKey: parsed?.sidecarAdminKey ?? parsed?.adminKey ?? '',
       fallbackConverterUrl:
         parsed?.fallbackConverterUrl?.trim() || DEFAULT_FALLBACK_CONVERTER_URL,
     };
@@ -87,6 +89,7 @@ export function loadSidecarConfig() {
     return {
       sidecarUrl: '',
       sidecarApiKey: '',
+      sidecarAdminKey: '',
       fallbackConverterUrl: DEFAULT_FALLBACK_CONVERTER_URL,
     };
   }
@@ -95,13 +98,19 @@ export function loadSidecarConfig() {
 /**
  * Persist sidecar & fallback converter config to localStorage.
  */
-export function saveSidecarConfig({ sidecarUrl, sidecarApiKey, fallbackConverterUrl }) {
+export function saveSidecarConfig({
+  sidecarUrl,
+  sidecarApiKey,
+  sidecarAdminKey,
+  fallbackConverterUrl,
+}) {
   try {
     localStorage.setItem(
       SIDECAR_STORAGE_KEY,
       JSON.stringify({
         sidecarUrl: (sidecarUrl || '').trim(),
         sidecarApiKey: (sidecarApiKey || '').trim(),
+        sidecarAdminKey: (sidecarAdminKey || '').trim(),
         fallbackConverterUrl:
           (fallbackConverterUrl || '').trim() || DEFAULT_FALLBACK_CONVERTER_URL,
       })
@@ -245,18 +254,21 @@ async function readErrorMessage(res, fallback) {
 export async function waitForSidecarJob({
   baseUrl,
   apiKey,
+  adminKey = '',
   url,
   title = '',
   format = 'mp4',
   quality = 'max',
   includeDubs = false,
   dubLanguage = '',
+  force = false,
   signal,
   onProgress,
 }) {
   const stored = loadSidecarConfig();
   const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
   const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  const resolvedAdminKey = (adminKey || stored.sidecarAdminKey || resolvedKey || '').trim();
   const resolvedQuality = normalizeVideoQuality(quality);
 
   if (!cleanUrl || !resolvedKey) {
@@ -264,7 +276,7 @@ export async function waitForSidecarJob({
   }
 
   onProgress?.({
-    phase: 'Checking Sidecar library...',
+    phase: force ? 'Force re-downloading (fresh merge)...' : 'Checking Sidecar library...',
     state: 'queued',
     percent: 0,
     pct: null,
@@ -274,12 +286,17 @@ export async function waitForSidecarJob({
     totalBytes: 0,
   });
 
-  // Step 1: Start async extraction job (single-language default; checks PC SSD cache first!)
+  // Step 1: Start async extraction job (single-language default; checks PC SSD cache first unless force=true)
   let startRes;
+  const startHeaders = buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' });
+  if (force && resolvedAdminKey) {
+    startHeaders['x-sidecar-admin-key'] = resolvedAdminKey;
+  }
   try {
-    startRes = await fetch(`${cleanUrl}/extract/start`, {
+    const startUrl = force ? `${cleanUrl}/extract/start?force=true` : `${cleanUrl}/extract/start`;
+    startRes = await fetch(startUrl, {
       method: 'POST',
-      headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
+      headers: startHeaders,
       body: JSON.stringify({
         url,
         title: String(title || ''),
@@ -287,6 +304,7 @@ export async function waitForSidecarJob({
         quality: resolvedQuality,
         includeDubs: Boolean(includeDubs),
         dubLanguage: String(dubLanguage || ''),
+        force: Boolean(force),
       }),
       signal,
     });
@@ -1045,4 +1063,67 @@ export async function downloadQueuedDubViaSidecar({ baseUrl, apiKey, queueId }) 
     blob: new Blob([blob], { type: 'audio/mpeg' }),
     sizeBytes: blob.size,
   };
+}
+
+
+// =========================================================================
+// Admin-Only Sidecar SSD Library Client (x-sidecar-admin-key)
+// =========================================================================
+
+function resolveAdminHeaders(adminKey, apiKey, extra = {}) {
+  const stored = loadSidecarConfig();
+  const resolvedApi = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+  const resolvedAdmin = (adminKey || stored.sidecarAdminKey || resolvedApi || '').trim();
+  return buildAuthHeaders(resolvedApi, {
+    'x-sidecar-admin-key': resolvedAdmin,
+    ...extra,
+  });
+}
+
+export async function fetchSidecarCacheLibrary({ baseUrl, apiKey, adminKey } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  if (!cleanUrl) throw new Error('Sidecar URL is not configured.');
+  const res = await fetch(`${cleanUrl}/api/cache`, {
+    method: 'GET',
+    headers: resolveAdminHeaders(adminKey, apiKey),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to load Sidecar Library (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function deleteSidecarCacheItem({ baseUrl, apiKey, adminKey, key } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  if (!cleanUrl || !key) throw new Error('Sidecar URL and cache key are required.');
+  const res = await fetch(`${cleanUrl}/api/cache/${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+    headers: resolveAdminHeaders(adminKey, apiKey),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to delete cached item (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function renameSidecarCacheItem({ baseUrl, apiKey, adminKey, key, title } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  if (!cleanUrl || !key || !title) {
+    throw new Error('Sidecar URL, cache key, and title are required.');
+  }
+  const res = await fetch(`${cleanUrl}/api/cache/${encodeURIComponent(key)}`, {
+    method: 'PATCH',
+    headers: resolveAdminHeaders(adminKey, apiKey, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ title }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to rename cached item (HTTP ${res.status})`);
+  }
+  return data;
 }

@@ -121,6 +121,8 @@ function SortableQueueCard({
   onRemove,
   onDeleteLocalFile,
   onExportLocalFile,
+  onForceRedownload,
+  isAdmin = false,
   onTogglePinOffline,
   onUploadToR2,
   onSaveR2Offline,
@@ -772,6 +774,18 @@ function SortableQueueCard({
                 )
               ))}
 
+            {isAdmin && onForceRedownload && item.sourceUrl && (
+              <button
+                type="button"
+                onClick={() => onForceRedownload(item)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 transition hover:bg-indigo-500/15 hover:text-indigo-200"
+                title="Admin: bypass Sidecar SSD cache and force fresh yt-dlp + ffmpeg merge"
+              >
+                <RefreshCw className="h-2.5 w-2.5" />
+                Force Re-download (Fresh Merge)
+              </button>
+            )}
+
             {item.isOfflineReady && onDeleteLocalFile && (
               <button
                 type="button"
@@ -893,9 +907,11 @@ export default function QueuePanel({
   sidecarConfigured = false,
   videoQuality = 'max',
   onChangeVideoQuality,
+  isAdmin = false,
   pacingMode = 'normal',
   onChangePacingMode,
   onSkipDownloadCooldown,
+  onForceRedownload,
   r2Configured = false,
   r2Transfer = null,
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
@@ -1583,32 +1599,41 @@ export default function QueuePanel({
                   )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] font-semibold text-zinc-400">Pacing</span>
-                    <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
-                      <button
-                        type="button"
-                        onClick={() => onChangePacingMode?.('normal')}
-                        className={`rounded px-1.5 py-1 transition ${
-                          pacingMode !== 'overnight'
-                            ? 'bg-emerald-500 text-black'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                        title="40s cooldown between YouTube downloads (0s on Sidecar cache hits)"
+                    {isAdmin ? (
+                      <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => onChangePacingMode?.('normal')}
+                          className={`rounded px-1.5 py-1 transition ${
+                            pacingMode !== 'overnight'
+                              ? 'bg-emerald-500 text-black'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                          title="40s cooldown between YouTube downloads (0s on Sidecar cache hits)"
+                        >
+                          Normal (40s)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangePacingMode?.('overnight')}
+                          className={`rounded px-1.5 py-1 transition ${
+                            pacingMode === 'overnight'
+                              ? 'bg-indigo-400 text-black'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                          title="Random 2m, 3m, or 5m stealth cooldown between YouTube downloads (0s on Sidecar cache hits)"
+                        >
+                          Overnight (2–5m)
+                        </button>
+                      </div>
+                    ) : (
+                      <span
+                        className="rounded-md border border-indigo-400/35 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-300"
+                        title="Mandated randomized cooldown between uncached YouTube downloads (cache hits are instant)"
                       >
-                        Normal (40s)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onChangePacingMode?.('overnight')}
-                        className={`rounded px-1.5 py-1 transition ${
-                          pacingMode === 'overnight'
-                            ? 'bg-indigo-400 text-black'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                        title="Random 2m, 3m, or 5m stealth cooldown between YouTube downloads (0s on Sidecar cache hits)"
-                      >
-                        Overnight (2–5m)
-                      </button>
-                    </div>
+                        Overnight Pacing (2–5m)
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2411,7 +2436,7 @@ export default function QueuePanel({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  {batchDownload.status === 'cooldown' && onSkipDownloadCooldown && (
+                  {isAdmin && batchDownload.status === 'cooldown' && onSkipDownloadCooldown && (
                     <button
                       type="button"
                       onClick={onSkipDownloadCooldown}
@@ -2626,6 +2651,8 @@ export default function QueuePanel({
                     onRemove={activePlaylist?.isOwner !== false ? onRemoveFromQueue : null}
                     onDeleteLocalFile={onDeleteLocalFile}
                     onExportLocalFile={onExportLocalFile}
+                    onForceRedownload={onForceRedownload}
+                    isAdmin={isAdmin}
                     onTogglePinOffline={onTogglePinOffline}
                     onUploadToR2={onUploadToR2}
                     onSaveR2Offline={onSaveR2Offline}

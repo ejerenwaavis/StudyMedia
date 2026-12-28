@@ -536,6 +536,10 @@ export class UnifiedSidecarQueue {
    * Immediately skip an active Normal/Overnight pacing cooldown timer and start the next queued download.
    */
   skipCooldown() {
+    // Only Admins may manually skip cooldown waits (non-admins have mandated Overnight pacing)
+    if (typeof this.callbacks.isAdmin === 'function' && !this.callbacks.isAdmin()) {
+      return false;
+    }
     const waiting = this.queue.find((e) => e.status === 'cooldown');
     if (!waiting) return false;
     waiting._skipCooldown = true;
@@ -675,6 +679,7 @@ export class UnifiedSidecarQueue {
       autoPlayOnComplete = false,
       silentPreflight = false,
       silentToast = false,
+      force = false,
     } = {}
   ) {
     const rawList = Array.isArray(itemsInput) ? itemsInput : [itemsInput];
@@ -695,21 +700,22 @@ export class UnifiedSidecarQueue {
       if (!item) continue;
       const itemId = item.id || item.videoId;
       if (!itemId || String(itemId).startsWith('playlist:')) continue;
-      if (item.isOfflineReady) continue;
+      if (item.isOfflineReady && !force) continue;
 
       const existing = this.queue.find(
         (e) => e.itemId === itemId && isUnfinishedStatus(e.status)
       );
       if (existing) {
-        // If it was paused or errored, refresh its format/quality and ready it to run
-        if (existing.status === 'paused' || existing.status === 'error') {
+        // If it was paused, errored, or admin forced re-download, refresh and queue it
+        if (existing.status === 'paused' || existing.status === 'error' || force) {
           this._discardSidecarJob(existing);
           existing.format = cleanFormat;
           existing.quality = quality;
+          existing.force = Boolean(force);
           existing.status = 'queued';
           existing.error = null;
           existing.progress = {
-            phase: 'Queued',
+            phase: force ? 'Force re-download queued' : 'Queued',
             pct: 0,
             speed: null,
             eta: null,
@@ -724,7 +730,7 @@ export class UnifiedSidecarQueue {
       }
 
       const url = getExternalUrl(item);
-      if (!url || item.sourceType !== 'youtube') continue;
+      if (!url || (!force && item.sourceType !== 'youtube')) continue;
 
       const entry = {
         itemId,
@@ -738,6 +744,7 @@ export class UnifiedSidecarQueue {
         localBlobId: item.localBlobId || null,
         format: cleanFormat,
         quality,
+        force: Boolean(force),
         addedAt: Date.now(),
         order: this.queue.length,
         autoPlayOnComplete: Boolean(autoPlayOnComplete && rawList.length === 1),
@@ -1007,6 +1014,7 @@ export class UnifiedSidecarQueue {
    * linked Device Folder root, or IndexedDB.
    */
   async _bindIfAlreadyOffline(entry) {
+    if (entry?.force) return false;
     const targetDir = await this._resolveTargetDirForEntry(entry, { create: false });
     const activeFolder = getActiveFolderHandle();
     const hints = { title: entry.title };
@@ -1360,7 +1368,7 @@ export class UnifiedSidecarQueue {
           entry.status = 'downloading';
           entry.error = null;
           entry.progress = {
-            phase: 'Checking Sidecar library...',
+            phase: entry.force ? 'Force re-downloading (fresh merge)...' : 'Checking Sidecar library...',
             pct: 0,
             speed: null,
             eta: null,
@@ -1374,10 +1382,12 @@ export class UnifiedSidecarQueue {
             const job = await waitForSidecarJob({
               baseUrl: liveCfg.sidecarUrl,
               apiKey: liveCfg.sidecarApiKey,
+              adminKey: liveCfg.sidecarAdminKey || '',
               url: entry.url,
               title: entry.title || '',
               format: entry.format,
               quality: entry.quality,
+              force: Boolean(entry.force),
               signal,
               onProgress: (prog) => {
                 if (entry.status !== 'downloading') return;
@@ -1531,10 +1541,15 @@ export class UnifiedSidecarQueue {
         if (this.clearAllRequested || this.stopLanes) break;
 
         // Randomized Overnight (2m/3m/5m) or Normal (40s) pacing cooldown ONLY when YouTube was actually contacted (!wasCacheHit)
-        // Sidecar Cache HITs bypass the cooldown completely (0s delay)!
+        // Non-admin users are strictly mandated to Overnight (2–5m) pacing!
+        // Sidecar Cache HITs bypass the cooldown completely (0s delay) for all users.
         const nextQueued = this.queue.find((e) => e.status === 'queued');
         if (nextQueued && !wasCacheHit && (itemSucceeded || entry.status === 'error')) {
-          const pacingMode = this.callbacks.getPacingMode?.() || loadDownloadPacing();
+          const isAdminUser =
+            typeof this.callbacks.isAdmin === 'function' ? Boolean(this.callbacks.isAdmin()) : false;
+          const pacingMode = isAdminUser
+            ? this.callbacks.getPacingMode?.() || loadDownloadPacing()
+            : 'overnight';
           const cooldownSec = pickCooldownSeconds(pacingMode);
           const cooldownAbort = new AbortController();
           nextQueued._abort = cooldownAbort;

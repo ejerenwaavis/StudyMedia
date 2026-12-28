@@ -26,6 +26,7 @@ import {
   DEFAULT_FALLBACK_CONVERTER_URL,
   VIDEO_QUALITY_OPTIONS,
 } from '../utils/sidecarClient';
+import SidecarLibraryPanel from './SidecarLibraryPanel';
 
 const STORAGE_CAP_OPTIONS = [
   { mb: 1024, label: '1 GB (1024 MB)' },
@@ -49,6 +50,8 @@ export default function SettingsModal({
   currentUser = null,
   sidecarUrl = '',
   sidecarApiKey = '',
+  sidecarAdminKey = '',
+  isAdmin = false,
   videoQuality = 'max',
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
   folderStatus = null,
@@ -72,6 +75,8 @@ export default function SettingsModal({
   const [wsId, setWsId] = useState(workspaceId);
   const [scUrl, setScUrl] = useState(sidecarUrl);
   const [scKey, setScKey] = useState(sidecarApiKey);
+  const [scAdminKey, setScAdminKey] = useState(sidecarAdminKey);
+  const [activeTab, setActiveTab] = useState('general'); // 'general' | 'library'
   const [preferredQuality, setPreferredQuality] = useState(videoQuality || 'max');
   const [showKey, setShowKey] = useState(false);
   const [converterUrl, setConverterUrl] = useState(
@@ -98,6 +103,8 @@ export default function SettingsModal({
     setWsId(workspaceId);
     setScUrl(sidecarUrl);
     setScKey(sidecarApiKey);
+    setScAdminKey(sidecarAdminKey || '');
+    setActiveTab('general');
     setPreferredQuality(videoQuality || 'max');
     setShowKey(false);
     setConverterUrl(fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL);
@@ -134,6 +141,7 @@ export default function SettingsModal({
       workspaceId: wsId.trim() || 'default',
       sidecarUrl: scUrl.trim(),
       sidecarApiKey: scKey.trim(),
+      sidecarAdminKey: scAdminKey.trim(),
       videoQuality: preferredQuality,
       fallbackConverterUrl: converterUrl.trim() || DEFAULT_FALLBACK_CONVERTER_URL,
     });
@@ -183,6 +191,55 @@ export default function SettingsModal({
           </button>
         </div>
 
+        {/* Admin-only tab bar: Sidecar Library is strictly hidden from non-admin users */}
+        {isAdmin && (
+          <div className="mb-4 flex rounded-xl bg-obsidian-950 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('general')}
+              className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
+                activeTab === 'general'
+                  ? 'bg-obsidian-800 text-amber-400 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              General
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('library')}
+              className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
+                activeTab === 'library'
+                  ? 'bg-obsidian-800 text-indigo-300 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Sidecar Library
+            </button>
+          </div>
+        )}
+
+        {isAdmin && activeTab === 'library' ? (
+          <div className="space-y-4">
+            <SidecarLibraryPanel
+              sidecarUrl={scUrl}
+              sidecarApiKey={scKey}
+              sidecarAdminKey={scAdminKey}
+            />
+            <div className="flex items-center justify-between gap-2 pt-2">
+              <span className="font-mono text-[10px] text-zinc-500">
+                StudyMedia v4.7 • Dec 28
+              </span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl bg-obsidian-800 px-4 py-2 text-xs font-semibold text-zinc-200 hover:bg-obsidian-700"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           {/* Account & Cloud Vault Status */}
           {currentUser && (
@@ -547,6 +604,22 @@ export default function SettingsModal({
                 </div>
               </div>
 
+              {isAdmin && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-400">
+                    Sidecar Admin Key <span className="text-zinc-500">(optional override for Library &amp; Force Re-download)</span>
+                  </label>
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    value={scAdminKey}
+                    onChange={(e) => setScAdminKey(e.target.value)}
+                    placeholder="Defaults to Sidecar API Key if blank"
+                    autoComplete="off"
+                    className="w-full rounded-lg border border-zinc-700 bg-obsidian-900 px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-indigo-400 focus:outline-none"
+                  />
+                </div>
+              )}
+
               {sidecarPing && !sidecarPing.loading && !sidecarPing.ok && (
                 <p className="text-[11px] text-red-400">{sidecarPing.message}</p>
               )}
@@ -662,7 +735,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v4.6 • Dec 28
+              StudyMedia v4.7 • Dec 28
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -682,6 +755,7 @@ export default function SettingsModal({
             </div>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

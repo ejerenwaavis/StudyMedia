@@ -562,10 +562,14 @@ export default function App() {
 
   const [sidecarUrl, setSidecarUrl] = useState(initialSidecar.sidecarUrl);
   const [sidecarApiKey, setSidecarApiKey] = useState(initialSidecar.sidecarApiKey);
+  const [sidecarAdminKey, setSidecarAdminKey] = useState(initialSidecar.sidecarAdminKey || '');
   const [videoQuality, setVideoQuality] = useState(() => loadPreferredQuality());
   const [pacingMode, setPacingMode] = useState(() => loadDownloadPacing());
   const pacingModeRef = useRef(pacingMode);
   pacingModeRef.current = pacingMode;
+  const isAdmin = Boolean(auth?.user?.role === 'admin' || sidecarAdminKey?.trim());
+  const isAdminRef = useRef(isAdmin);
+  isAdminRef.current = isAdmin;
   const [captionsEnabled, setCaptionsEnabled] = useState(
     initialLocal?.captionsEnabled !== undefined ? Boolean(initialLocal.captionsEnabled) : false
   );
@@ -655,7 +659,8 @@ export default function App() {
   const showNotice = useCallback((text, type = 'success') => {
     setStatusToast({ id: Date.now(), type, text });
     clearTimeout(statusToastTimerRef.current);
-    statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 3800);
+    const ttl = type === 'error' ? 3800 : 1800;
+    statusToastTimerRef.current = setTimeout(() => setStatusToast(null), ttl);
   }, []);
 
   // Derived active playlist, sorted queue, history, and active playing item
@@ -2546,9 +2551,10 @@ export default function App() {
   activeItemIdRef.current = activeItemId;
 
   playlistDownloaderRef.current.configure({
-    getSidecarConfig: () => ({ sidecarUrl, sidecarApiKey }),
+    getSidecarConfig: () => ({ sidecarUrl, sidecarApiKey, sidecarAdminKey }),
     getPrimarySubLang: () => preferredCaptionLang || 'en',
     getPacingMode: () => pacingModeRef.current || 'normal',
+    isAdmin: () => isAdminRef.current,
     resolvePlaylistObj: (plId) =>
       (playlistsRef.current || []).find((p) => p.id === plId) || null,
     onQueuePersist: (serializedItems) => {
@@ -4555,8 +4561,26 @@ export default function App() {
     onFetchViaSidecar: handleFetchViaSidecar,
     onCancelQueuedDownload: handleCancelQueuedDownload,
     onStartPlaylistDownload: handleStartPlaylistDownload,
-    pacingMode,
+    isAdmin,
+    pacingMode: isAdmin ? pacingMode : 'overnight',
+    onForceRedownload: async (item) => {
+      if (!isAdminRef.current) return;
+      if (!item?.sourceUrl) return;
+      const ownerPl =
+        playlistsRef.current.find((pl) => pl.items?.some((it) => it.id === item.id)) ||
+        activePlaylist;
+      showNotice(`Force re-downloading "${item.title}" (fresh merge)...`, 'info');
+      await playlistDownloaderRef.current.enqueue(item, {
+        playlistId: ownerPl?.id || 'default',
+        playlistName: ownerPl?.name || null,
+        format: item.mimeType?.startsWith('audio/') ? 'mp3' : 'mp4',
+        quality: videoQuality,
+        force: true,
+        autoPlayOnComplete: false,
+      });
+    },
     onChangePacingMode: (mode) => {
+      if (!isAdminRef.current) return;
       const saved = saveDownloadPacing(mode);
       setPacingMode(saved);
       showNotice(
@@ -5341,7 +5365,7 @@ export default function App() {
 
       {/* Live Hardware Signal Intercept Toast */}
       {showSignalToast && lastSignal && (
-        <div className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-amber-500/40 bg-obsidian-900/95 px-4 py-2 text-xs font-semibold text-white shadow-2xl backdrop-blur-md">
+        <div className="pointer-events-none fixed left-1/2 top-14 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-amber-500/40 bg-obsidian-900/95 px-4 py-2 text-xs font-semibold text-white shadow-2xl backdrop-blur-md">
           <Radio className="h-4 w-4 text-amber-400" />
           <span className="font-mono text-amber-400">{lastSignal.type}</span>
           <span className="text-zinc-300">{lastSignal.detail}</span>
@@ -5404,7 +5428,7 @@ export default function App() {
       {/* Status Toast */}
       {statusToast && (
         <div
-          className={`fixed bottom-16 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold shadow-2xl backdrop-blur-md ${
+          className={`pointer-events-none fixed left-1/2 top-3 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-xs font-semibold shadow-2xl backdrop-blur-md ${
             statusToast.type === 'error'
               ? 'border-red-500/40 bg-obsidian-900/95 text-red-300'
               : statusToast.type === 'info'
@@ -5437,6 +5461,8 @@ export default function App() {
         currentUser={auth?.user || null}
         sidecarUrl={sidecarUrl}
         sidecarApiKey={sidecarApiKey}
+        sidecarAdminKey={sidecarAdminKey}
+        isAdmin={isAdmin}
         videoQuality={videoQuality}
         fallbackConverterUrl={fallbackConverterUrl}
         folderStatus={folderStatus}
@@ -5459,6 +5485,13 @@ export default function App() {
           setWorkspaceId(next.workspaceId);
           setSidecarUrl(next.sidecarUrl || '');
           setSidecarApiKey(next.sidecarApiKey || '');
+          setSidecarAdminKey(next.sidecarAdminKey || '');
+          saveSidecarConfig({
+            sidecarUrl: next.sidecarUrl || '',
+            sidecarApiKey: next.sidecarApiKey || '',
+            sidecarAdminKey: next.sidecarAdminKey || '',
+            fallbackConverterUrl: next.fallbackConverterUrl || DEFAULT_FALLBACK_CONVERTER_URL,
+          });
           if (playlistDownloaderRef.current.hasPausedOrPendingItems()) {
             sidecarWasOfflineRef.current = true;
             resumePromptDismissedRef.current = false;
