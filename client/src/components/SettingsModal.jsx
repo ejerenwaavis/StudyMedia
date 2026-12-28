@@ -662,7 +662,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v4.5.1 • Dec 27
+              StudyMedia v4.6 • Dec 28
             </span>
             <div className="flex items-center gap-2">
               <button

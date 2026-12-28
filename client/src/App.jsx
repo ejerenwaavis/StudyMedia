@@ -117,7 +117,11 @@ import {
   normalizeVideoQuality,
   DEFAULT_FALLBACK_CONVERTER_URL,
 } from './utils/sidecarClient';
-import { UnifiedSidecarQueue } from './utils/playlistDownloader';
+import {
+  UnifiedSidecarQueue,
+  loadDownloadPacing,
+  saveDownloadPacing,
+} from './utils/playlistDownloader';
 
 const STORAGE_KEY = 'studymedia_state_v1';
 const DEFAULT_PLAYLIST_ID = 'default';
@@ -559,6 +563,9 @@ export default function App() {
   const [sidecarUrl, setSidecarUrl] = useState(initialSidecar.sidecarUrl);
   const [sidecarApiKey, setSidecarApiKey] = useState(initialSidecar.sidecarApiKey);
   const [videoQuality, setVideoQuality] = useState(() => loadPreferredQuality());
+  const [pacingMode, setPacingMode] = useState(() => loadDownloadPacing());
+  const pacingModeRef = useRef(pacingMode);
+  pacingModeRef.current = pacingMode;
   const [captionsEnabled, setCaptionsEnabled] = useState(
     initialLocal?.captionsEnabled !== undefined ? Boolean(initialLocal.captionsEnabled) : false
   );
@@ -2541,6 +2548,7 @@ export default function App() {
   playlistDownloaderRef.current.configure({
     getSidecarConfig: () => ({ sidecarUrl, sidecarApiKey }),
     getPrimarySubLang: () => preferredCaptionLang || 'en',
+    getPacingMode: () => pacingModeRef.current || 'normal',
     resolvePlaylistObj: (plId) =>
       (playlistsRef.current || []).find((p) => p.id === plId) || null,
     onQueuePersist: (serializedItems) => {
@@ -4547,6 +4555,21 @@ export default function App() {
     onFetchViaSidecar: handleFetchViaSidecar,
     onCancelQueuedDownload: handleCancelQueuedDownload,
     onStartPlaylistDownload: handleStartPlaylistDownload,
+    pacingMode,
+    onChangePacingMode: (mode) => {
+      const saved = saveDownloadPacing(mode);
+      setPacingMode(saved);
+      showNotice(
+        saved === 'overnight'
+          ? 'Overnight pacing enabled (random 2m / 3m / 5m cooldown; 0s on cache hits).'
+          : 'Normal pacing enabled (40s cooldown; 0s on cache hits).',
+        'info'
+      );
+    },
+    onSkipDownloadCooldown: () => {
+      const skipped = playlistDownloaderRef.current?.skipCooldown?.();
+      if (skipped) showNotice('Skipped cooldown — starting next download now.', 'info');
+    },
     onTogglePausePlaylistDownload: handleTogglePausePlaylistDownload,
     onCancelPlaylistDownload: handleCancelPlaylistDownload,
     onResumeDownloadQueue: handleResumeDownloadQueue,

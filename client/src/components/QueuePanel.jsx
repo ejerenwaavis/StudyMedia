@@ -893,6 +893,9 @@ export default function QueuePanel({
   sidecarConfigured = false,
   videoQuality = 'max',
   onChangeVideoQuality,
+  pacingMode = 'normal',
+  onChangePacingMode,
+  onSkipDownloadCooldown,
   r2Configured = false,
   r2Transfer = null,
   fallbackConverterUrl = DEFAULT_FALLBACK_CONVERTER_URL,
@@ -1578,6 +1581,35 @@ export default function QueuePanel({
                       </div>
                     </div>
                   )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-zinc-400">Pacing</span>
+                    <div className="flex rounded-md bg-obsidian-900 p-0.5 text-[10px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => onChangePacingMode?.('normal')}
+                        className={`rounded px-1.5 py-1 transition ${
+                          pacingMode !== 'overnight'
+                            ? 'bg-emerald-500 text-black'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                        title="40s cooldown between YouTube downloads (0s on Sidecar cache hits)"
+                      >
+                        Normal (40s)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangePacingMode?.('overnight')}
+                        className={`rounded px-1.5 py-1 transition ${
+                          pacingMode === 'overnight'
+                            ? 'bg-indigo-400 text-black'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                        title="Random 2m, 3m, or 5m stealth cooldown between YouTube downloads (0s on Sidecar cache hits)"
+                      >
+                        Overnight (2–5m)
+                      </button>
+                    </div>
+                  </div>
                   <button
                     type="button"
                     disabled={!pendingYouTubeCount}
@@ -2379,6 +2411,16 @@ export default function QueuePanel({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {batchDownload.status === 'cooldown' && onSkipDownloadCooldown && (
+                    <button
+                      type="button"
+                      onClick={onSkipDownloadCooldown}
+                      title="Skip cooldown wait and start next download now"
+                      className="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300 transition hover:bg-indigo-500/25"
+                    >
+                      Skip Wait
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onTogglePausePlaylistDownload}
@@ -2434,7 +2476,12 @@ export default function QueuePanel({
 
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-800">
                 <div
-                  className="h-full rounded-full bg-emerald-400 transition-all duration-300"
+                  className={`h-full rounded-full bg-emerald-400 transition-all duration-300 ${
+                    batchDownload.isFinalizing ||
+                    String(batchDownload.phase || '').toLowerCase().includes('finalizing')
+                      ? 'animate-pulse bg-sky-400'
+                      : ''
+                  }`}
                   style={{
                     width: `${Math.min(
                       100,

@@ -663,9 +663,14 @@ export async function saveStreamToFolder(
   }
   activePartFiles.add(partName);
 
-  const reader = response.body.getReader();
   let bytesWritten = 0;
   let closed = false;
+  const abortListener = () => {
+    // Triggers pipeTo cancellation cleanly when user aborts mid-stream
+  };
+  if (signal && typeof signal.addEventListener === 'function') {
+    signal.addEventListener('abort', abortListener, { once: true });
+  }
 
   const discardPart = async () => {
     if (!closed) {
@@ -674,47 +679,126 @@ export async function saveStreamToFolder(
       } catch {
         // ignore
       }
-    }
-    try {
-      await reader.cancel();
-    } catch {
-      // ignore
+      closed = true;
     }
     await removeEntryQuietly(dir, partName);
   };
 
   try {
-    while (true) {
-      if (signal?.aborted) {
-        const abortErr = new Error('Save cancelled');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      let chunk;
+    // Prefer zero-RAM TransformStream + pipeTo(writable) so Chrome streams straight to disk
+    // without buffering the entire 190+ MB MP4 in JS RAM.
+    const canPipeTransform =
+      typeof TransformStream !== 'undefined' &&
+      typeof response.body.pipeThrough === 'function' &&
+      typeof response.body.pipeTo === 'function';
+
+    if (canPipeTransform) {
+      const progressTransform = new TransformStream({
+        transform(chunk, controller) {
+          if (signal?.aborted) {
+            const abortErr = new Error('Save cancelled');
+            abortErr.name = 'AbortError';
+            controller.error(abortErr);
+            return;
+          }
+          const len = chunk?.byteLength || chunk?.length || 0;
+          if (len > 0) {
+            bytesWritten += len;
+            const pct =
+              expected > 0 ? Math.min(100, Math.round((bytesWritten / expected) * 100)) : null;
+            const finalizing = expected > 0 && bytesWritten >= expected;
+            onProgress?.({ bytesWritten, totalBytes: expected, pct, finalizing });
+          }
+          controller.enqueue(chunk);
+        },
+        flush() {
+          onProgress?.({
+            bytesWritten,
+            totalBytes: expected || bytesWritten,
+            pct: 100,
+            finalizing: true,
+          });
+        },
+      });
+
       try {
-        chunk = await reader.read();
-      } catch (readErr) {
-        if (signal?.aborted || readErr?.name === 'AbortError') {
+        await response.body
+          .pipeThrough(progressTransform)
+          .pipeTo(writable, signal ? { signal } : undefined);
+        closed = true;
+      } catch (pipeErr) {
+        if (signal?.aborted || pipeErr?.name === 'AbortError') {
           const abortErr = new Error('Save cancelled');
           abortErr.name = 'AbortError';
           throw abortErr;
         }
-        const netErr = new Error('Connection dropped while saving file from Home Sidecar.');
+        const netErr = new Error(
+          pipeErr?.message || 'Connection dropped while streaming file to Device Folder.'
+        );
         netErr.isSidecarDisconnect = true;
         throw netErr;
       }
-      if (chunk.done) break;
-      if (chunk.value && chunk.value.byteLength > 0) {
-        try {
-          await writable.write(chunk.value);
-        } catch (writeErr) {
-          const err = new Error(writeErr?.message || 'Disk write failed in Device Folder.');
-          err.isFolderWriteError = true;
-          throw err;
+    } else {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          if (signal?.aborted) {
+            const abortErr = new Error('Save cancelled');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          let chunk;
+          try {
+            chunk = await reader.read();
+          } catch (readErr) {
+            if (signal?.aborted || readErr?.name === 'AbortError') {
+              const abortErr = new Error('Save cancelled');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            const netErr = new Error('Connection dropped while saving file from Home Sidecar.');
+            netErr.isSidecarDisconnect = true;
+            throw netErr;
+          }
+          if (chunk.done) break;
+          if (chunk.value && chunk.value.byteLength > 0) {
+            try {
+              await writable.write(chunk.value);
+            } catch (writeErr) {
+              const err = new Error(writeErr?.message || 'Disk write failed in Device Folder.');
+              err.isFolderWriteError = true;
+              throw err;
+            }
+            bytesWritten += chunk.value.byteLength;
+            const pct =
+              expected > 0 ? Math.min(100, Math.round((bytesWritten / expected) * 100)) : null;
+            const finalizing = expected > 0 && bytesWritten >= expected;
+            onProgress?.({ bytesWritten, totalBytes: expected, pct, finalizing });
+          }
         }
-        bytesWritten += chunk.value.byteLength;
-        const pct = expected > 0 ? Math.min(100, Math.round((bytesWritten / expected) * 100)) : null;
-        onProgress?.({ bytesWritten, totalBytes: expected, pct });
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+
+      onProgress?.({
+        bytesWritten,
+        totalBytes: expected || bytesWritten,
+        pct: 100,
+        finalizing: true,
+      });
+
+      try {
+        await writable.close();
+        closed = true;
+      } catch (closeErr) {
+        closed = true;
+        const err = new Error(closeErr?.message || 'Could not finalize file in Device Folder.');
+        err.isFolderWriteError = true;
+        throw err;
       }
     }
 
@@ -731,15 +815,12 @@ export async function saveStreamToFolder(
       throw err;
     }
 
-    try {
-      await writable.close();
-      closed = true;
-    } catch (closeErr) {
-      closed = true;
-      const err = new Error(closeErr?.message || 'Could not finalize file in Device Folder.');
-      err.isFolderWriteError = true;
-      throw err;
-    }
+    onProgress?.({
+      bytesWritten,
+      totalBytes: expected || bytesWritten,
+      pct: 100,
+      finalizing: true,
+    });
 
     // Verify what actually landed on disk before committing
     const stagedFile = await partHandle.getFile();
@@ -818,13 +899,16 @@ export async function saveStreamToFolder(
     await discardPart();
     throw err;
   } finally {
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', abortListener);
+    }
     activePartFiles.delete(partName);
   }
 }
 
 /**
- * Write extracted media ({videoId}.mp4 or {videoId}.mp3) and WebVTT captions ({videoId}.{lang}.vtt)
- * directly into the linked Device Folder on disk.
+ * Write extracted media (<SanitizedTitle>.mp4 or .mp3) and WebVTT captions
+ * directly into the linked Device Folder on disk using chunked streaming (`blob.stream().pipeTo`).
  */
 export async function saveMediaToFolder(
   videoId,
@@ -850,9 +934,22 @@ export async function saveMediaToFolder(
   const mediaFileName = `${titleStem}.${cleanExt}`;
 
   const fileHandle = await dir.getFileHandle(mediaFileName, { create: true });
-  const writable = await fileHandle.createWritable();
-  await writable.write(blob);
-  await writable.close();
+  const writable = await fileHandle.createWritable({ keepExistingData: false });
+  try {
+    if (typeof blob.stream === 'function') {
+      await blob.stream().pipeTo(writable);
+    } else {
+      await writable.write(blob);
+      await writable.close();
+    }
+  } catch (writeErr) {
+    try {
+      await writable.abort();
+    } catch {
+      // ignore
+    }
+    throw writeErr;
+  }
 
   // Save extracted WebVTT tracks alongside the video as <SanitizedTitle>.<lang>.vtt
   const savedSubsCount = await writeSubtitlesToDir(dir, titleStem, subtitles);

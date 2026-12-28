@@ -25,18 +25,52 @@ import {
 } from '../storage/folderStorage.js';
 
 export const DOWNLOAD_QUEUE_STORAGE_KEY = 'studymedia_download_queue';
+export const PACING_STORAGE_KEY = 'studymedia_download_pacing';
 
-const COOLDOWN_MIN_SEC = 15;
-const COOLDOWN_MAX_SEC = 35;
+const NORMAL_COOLDOWN_SEC = 40;
+const OVERNIGHT_COOLDOWN_CHOICES = [120, 180, 300]; // 2m, 3m, or 5m randomized
 const BACKOFF_429_SEC = 120;
 const MAX_429_RETRIES_PER_ITEM = 2;
 const MAX_STAGED_AHEAD = 3; // Lane 1 may run at most 3 finished files ahead of Lane 2
 const MAX_SAVE_ATTEMPTS = 3;
 
-function randomCooldownSeconds() {
-  return (
-    Math.floor(Math.random() * (COOLDOWN_MAX_SEC - COOLDOWN_MIN_SEC + 1)) + COOLDOWN_MIN_SEC
-  );
+export function loadDownloadPacing() {
+  if (typeof localStorage === 'undefined') return 'normal';
+  try {
+    const val = localStorage.getItem(PACING_STORAGE_KEY);
+    return val === 'overnight' ? 'overnight' : 'normal';
+  } catch {
+    return 'normal';
+  }
+}
+
+export function saveDownloadPacing(mode) {
+  const clean = mode === 'overnight' ? 'overnight' : 'normal';
+  if (typeof localStorage === 'undefined') return clean;
+  try {
+    localStorage.setItem(PACING_STORAGE_KEY, clean);
+  } catch {
+    // ignore storage errors
+  }
+  return clean;
+}
+
+function formatCooldownSeconds(secLeft) {
+  const s = Math.max(0, Math.round(secLeft));
+  if (s >= 60) {
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  }
+  return `${s}s`;
+}
+
+function pickCooldownSeconds(pacingMode = 'normal') {
+  if (pacingMode === 'overnight') {
+    const idx = Math.floor(Math.random() * OVERNIGHT_COOLDOWN_CHOICES.length);
+    return OVERNIGHT_COOLDOWN_CHOICES[idx];
+  }
+  return NORMAL_COOLDOWN_SEC;
 }
 
 function isUnfinishedStatus(status) {
@@ -384,7 +418,11 @@ export class UnifiedSidecarQueue {
     }
     if (saving) {
       const p = saving.progress?.pct;
-      laneParts.push(`Saving #${numberOf(saving)} to device${p != null ? ` (${p}%)` : ''}`);
+      if (saving.progress?.finalizing) {
+        laneParts.push(`Saving #${numberOf(saving)}: Finalizing on disk...`);
+      } else {
+        laneParts.push(`Saving #${numberOf(saving)} to device${p != null ? ` (${p}%)` : ''}`);
+      }
     }
     if (stagedWaiting > 0) laneParts.push(`${stagedWaiting} staged`);
     if (queuedCount > 0) laneParts.push(`${queuedCount} queued`);
@@ -392,10 +430,14 @@ export class UnifiedSidecarQueue {
     let summary = null;
     if (this.running && current) {
       const laneEntry = fetching || saving || current;
+      const activePacingMode = this.callbacks.getPacingMode?.() || loadDownloadPacing();
       summary = {
         isRunning: true,
         isPaused: this.paused,
         awaitingReconnect: false,
+        pacingMode: activePacingMode,
+        isCooldown: fetching?.status === 'cooldown',
+        isFinalizing: Boolean(saving?.progress?.finalizing),
         pendingCount: unfinished.length,
         playlistId: current.playlistId || null,
         status: this.paused ? 'paused' : fetching ? fetching.status : current.status,
@@ -488,6 +530,22 @@ export class UnifiedSidecarQueue {
     this._flushResumeWaiters();
     this._persistQueue();
     this._emit();
+  }
+
+  /**
+   * Immediately skip an active Normal/Overnight pacing cooldown timer and start the next queued download.
+   */
+  skipCooldown() {
+    const waiting = this.queue.find((e) => e.status === 'cooldown');
+    if (!waiting) return false;
+    waiting._skipCooldown = true;
+    try {
+      waiting._abort?.abort?.();
+    } catch {
+      // ignore
+    }
+    this._emit();
+    return true;
   }
 
   /**
@@ -1472,13 +1530,15 @@ export class UnifiedSidecarQueue {
 
         if (this.clearAllRequested || this.stopLanes) break;
 
-        // Randomized 15–35s pacing cooldown ONLY when YouTube was actually contacted (!wasCacheHit)
-        // and another queued item is waiting next!
+        // Randomized Overnight (2m/3m/5m) or Normal (40s) pacing cooldown ONLY when YouTube was actually contacted (!wasCacheHit)
+        // Sidecar Cache HITs bypass the cooldown completely (0s delay)!
         const nextQueued = this.queue.find((e) => e.status === 'queued');
         if (nextQueued && !wasCacheHit && (itemSucceeded || entry.status === 'error')) {
-          const cooldownSec = randomCooldownSeconds();
+          const pacingMode = this.callbacks.getPacingMode?.() || loadDownloadPacing();
+          const cooldownSec = pickCooldownSeconds(pacingMode);
           const cooldownAbort = new AbortController();
           nextQueued._abort = cooldownAbort;
+          nextQueued._skipCooldown = false;
 
           nextQueued.status = 'cooldown';
           const finishedCooldown = await this._runCountdown({
@@ -1486,8 +1546,12 @@ export class UnifiedSidecarQueue {
             signal: cooldownAbort.signal,
             onTick: (secLeft) => {
               nextQueued.status = 'cooldown';
+              const formatted = formatCooldownSeconds(secLeft);
               nextQueued.progress = {
-                phase: `Pacing cooldown (${secLeft}s until start)...`,
+                phase:
+                  pacingMode === 'overnight'
+                    ? `Overnight cooldown: next download in ${formatted}...`
+                    : `Next download in ${formatted}...`,
                 pct: Math.round(((cooldownSec - secLeft) / cooldownSec) * 100),
                 speed: null,
                 eta: null,
@@ -1497,7 +1561,9 @@ export class UnifiedSidecarQueue {
               this._emit();
             },
           });
+          const wasSkipped = Boolean(nextQueued._skipCooldown);
           nextQueued._abort = null;
+          nextQueued._skipCooldown = false;
 
           if (nextQueued._cancelledSingle) {
             this.queue = this.queue.filter((e) => e !== nextQueued);
@@ -1506,7 +1572,7 @@ export class UnifiedSidecarQueue {
             continue;
           }
 
-          if (!finishedCooldown && (this.clearAllRequested || this.stopLanes)) break;
+          if (!finishedCooldown && !wasSkipped && (this.clearAllRequested || this.stopLanes)) break;
           if (nextQueued.status === 'cooldown') {
             nextQueued.status = 'queued';
           }
@@ -1613,14 +1679,18 @@ export class UnifiedSidecarQueue {
         const resolvedTitle = opened.title || entry.stagedInfo?.title || entry.title || null;
         const resolvedResolution = opened.resolution || entry.stagedInfo?.resolution || null;
 
-        const onProg = ({ bytesWritten, totalBytes, pct }) => {
+        const onProg = ({ bytesWritten, totalBytes, pct, finalizing = false }) => {
+          const resolvedTotal = totalBytes || expectedBytes;
+          const isFinalizing =
+            Boolean(finalizing) || (resolvedTotal > 0 && bytesWritten >= resolvedTotal);
           entry.progress = {
-            phase: 'Saving to device...',
-            pct,
+            phase: isFinalizing ? 'Finalizing on disk...' : 'Saving to device...',
+            pct: isFinalizing ? 100 : pct,
+            finalizing: isFinalizing,
             speed: null,
             eta: null,
             receivedBytes: bytesWritten,
-            totalBytes: totalBytes || expectedBytes,
+            totalBytes: resolvedTotal,
           };
           this._emit();
         };
