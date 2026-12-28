@@ -211,7 +211,15 @@ function requireApiKey(req, res, next) {
     return res.status(429).json({ error: 'Too many failed auth attempts. Try again later.' });
   }
 
-  const provided = (req.headers['x-api-key'] || '').toString().trim();
+  const isRangeStreamPath =
+    req.method === 'GET' && req.path.startsWith('/extract/download/');
+  const provided = (
+    req.headers['x-api-key'] ||
+    (isRangeStreamPath ? req.query.apiKey : '') ||
+    ''
+  )
+    .toString()
+    .trim();
   if (!API_KEY || !provided || !safeKeyEquals(provided, API_KEY)) {
     recordAuthFailure(ip);
     return res.status(401).json({ error: 'Unauthorized' });

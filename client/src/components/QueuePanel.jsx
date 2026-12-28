@@ -387,7 +387,9 @@ function SortableQueueCard({
                   isErrorRetryable
                     ? 'border-red-500/40 bg-red-500/15 text-red-300'
                     : isStagedWaiting
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    ? queueEntry?.isPriorityNext || queueEntry?.stagedRank === 1
+                      ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-300'
+                      : 'border-zinc-600/60 bg-zinc-800/80 text-zinc-200'
                     : isPausedWaiting
                     ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
                     : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
@@ -396,7 +398,9 @@ function SortableQueueCard({
                 {isErrorRetryable
                   ? `Retry (#${queueEntry.position || 1})`
                   : isStagedWaiting
-                  ? 'Staged on PC'
+                  ? queueEntry?.isPriorityNext || queueEntry?.stagedRank === 1
+                    ? 'Ready on PC • Priority #1'
+                    : 'Ready on PC • Queued for Device'
                   : isPausedWaiting
                   ? `Paused (#${queueEntry.position || 1})`
                   : `Queued (#${queueEntry.position || 2})`}

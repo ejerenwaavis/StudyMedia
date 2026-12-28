@@ -106,6 +106,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
     onExitTheater,
     onReplaceWithLocalFile,
     onFetchViaSidecar,
+    onPrioritizeStagedItem,
+    onStreamFromPcNow,
+    stagedEntry = null,
     onNotify,
   },
   ref
@@ -918,13 +921,71 @@ const VideoPlayer = forwardRef(function VideoPlayer(
             </p>
           )}
 
-          {isExtracting && (
+          {isExtracting && (() => {
+            const isStagedOnly =
+              extractProgress?.state === 'staged' || stagedEntry?.status === 'staged';
+            const isPriority = Boolean(stagedEntry?.isPriorityNext || stagedEntry?.stagedRank === 1);
+            const isActivelySaving =
+              extractProgress?.state === 'saving' || stagedEntry?.status === 'saving';
+            const isFinalizing = Boolean(
+              extractProgress?.finalizing ||
+                String(extractProgress?.phase || '').toLowerCase().includes('finalizing')
+            );
+
+            if (isStagedOnly && !isActivelySaving) {
+              return (
+                <div className="mt-3 w-full max-w-md space-y-2.5 rounded-xl border border-zinc-700/80 bg-obsidian-950/90 p-3 text-left">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                        isPriority
+                          ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-300'
+                          : 'border-zinc-600/60 bg-zinc-800/80 text-zinc-200'
+                      }`}
+                    >
+                      {isPriority
+                        ? 'Ready on PC • Priority #1'
+                        : 'Ready on PC • Queued for Device'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isPriority}
+                      onClick={() => onPrioritizeStagedItem?.(source?.id || source?.videoId)}
+                      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition ${
+                        isPriority
+                          ? 'cursor-default border border-indigo-400/40 bg-indigo-500/15 text-indigo-300'
+                          : 'bg-amber-500 text-black hover:bg-amber-400'
+                      }`}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {isPriority ? 'Queued Next ✓' : 'Save to Device Next'}
+                    </button>
+                    {stagedEntry?.jobId && onStreamFromPcNow && (
+                      <button
+                        type="button"
+                        onClick={() => onStreamFromPcNow?.(source, stagedEntry)}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-xs font-bold text-emerald-300 transition hover:bg-emerald-500/25"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        Stream from PC Now
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            return (
             <div className="mt-3 w-full max-w-md rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-left">
               <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-emerald-300">
                 <span className="flex min-w-0 items-center gap-1.5">
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                   <span className="truncate">
-                    {extractProgress?.phase || 'Extracting on Home Sidecar...'}
+                    {isFinalizing
+                      ? 'Finalizing on disk...'
+                      : extractProgress?.phase || 'Extracting on Home Sidecar...'}
                   </span>
                 </span>
                 <span className="shrink-0 font-mono">
@@ -937,7 +998,9 @@ const VideoPlayer = forwardRef(function VideoPlayer(
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-obsidian-950">
                 <div
-                  className={`h-full rounded-full bg-emerald-400 transition-all duration-300 ${
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    isFinalizing ? 'animate-pulse bg-sky-400' : 'bg-emerald-400'
+                  } ${
                     extractProgress?.pct == null ||
                     (extractProgress?.state === 'queued' && extractProgress?.pct === 0)
                       ? 'w-1/3 animate-pulse'
@@ -967,8 +1030,19 @@ const VideoPlayer = forwardRef(function VideoPlayer(
                   <span>{extractProgress?.eta ? `ETA ${extractProgress.eta}` : ''}</span>
                 </div>
               )}
+              {isActivelySaving && stagedEntry?.jobId && onStreamFromPcNow && (
+                <button
+                  type="button"
+                  onClick={() => onStreamFromPcNow?.(source, stagedEntry)}
+                  className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-[11px] font-bold text-emerald-300 transition hover:bg-emerald-500/25"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  Stream from PC Now
+                </button>
+              )}
             </div>
-          )}
+            );
+          })()}
 
           {!isExtracting && extractError && (
             <div className="mt-3 w-full max-w-md rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-left text-xs text-red-200">

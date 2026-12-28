@@ -377,11 +377,15 @@ export class UnifiedSidecarQueue {
 
   getSnapshot() {
     let pos = 0;
+    const stagedIds = this.queue.filter((e) => e.status === 'staged').map((e) => e.itemId);
     return this.queue.map((entry) => {
       const unfinished = isUnfinishedStatus(entry.status);
       if (unfinished) pos += 1;
+      const stagedIdx = entry.status === 'staged' ? stagedIds.indexOf(entry.itemId) : -1;
       return {
         ...entry,
+        isPriorityNext: Boolean(entry.isPriorityNext || stagedIdx === 0),
+        stagedRank: stagedIdx >= 0 ? stagedIdx + 1 : null,
         position: unfinished ? pos : null,
         progress: entry.progress ? { ...entry.progress } : null,
       };
@@ -564,6 +568,60 @@ export class UnifiedSidecarQueue {
   }
 
   /**
+   * Jump a staged (Ready on PC) item to index 0 of the Lane 2 (PC-to-Device) transfer queue.
+   * NEVER pauses, cancels, or interrupts Lane 1 (yt-dlp downloads or Overnight cooldowns).
+   */
+  prioritizeStagedItem(videoId) {
+    const targetId = String(videoId || '').trim();
+    if (!targetId) return false;
+
+    const existingIdx = this.queue.findIndex(
+      (e) => e && (e.itemId === targetId || e.videoId === targetId)
+    );
+    if (existingIdx < 0) return false;
+
+    const entry = this.queue[existingIdx];
+    if (entry.status === 'saving') {
+      this.callbacks.onToast?.('Already transferring to your device...', 'info');
+      return true;
+    }
+
+    // Move directly to index 0 so `_saverLane` picks it immediately after the active transfer finishes
+    this.queue.splice(existingIdx, 1);
+    entry.isPriorityNext = true;
+    entry.status = 'staged';
+    entry.progress = {
+      ...(entry.progress || {}),
+      phase: 'Ready on PC • Priority #1',
+      pct: null,
+    };
+    this.queue.unshift(entry);
+    this._persistQueue();
+    this._emit();
+
+    const cfg = this.callbacks.getSidecarConfig?.() || {};
+    reportClientOpLog({
+      baseUrl: cfg.sidecarUrl,
+      apiKey: cfg.sidecarApiKey,
+      videoId: entry.videoId || entry.itemId,
+      stage: 'CLIENT_PRIORITY_JUMP',
+      details: 'moved_to_lane2_front',
+    });
+
+    this.callbacks.onToast?.('Moved to front of Device transfer queue (next up)', 'success');
+
+    // Wake Lane 2 if idle (without disturbing Lane 1!)
+    if (!this.lane2Active && !this.paused) {
+      this.lane2Active = true;
+      this._saverLane().finally(() => {
+        this.lane2Active = false;
+        this._emit();
+      });
+    }
+    return true;
+  }
+
+  /**
    * Flip all paused/error items back to 'queued' (or 'staged' when their finished file may still be waiting
    * on the Home Sidecar) and start the 2-lane download pipeline immediately.
    */
@@ -581,8 +639,8 @@ export class UnifiedSidecarQueue {
           error: null,
           _cancelledSingle: false,
           progress: {
-            phase: reuseStaged ? 'Staged on PC — waiting to save to device' : 'Queued',
-            pct: reuseStaged ? 100 : 0,
+            phase: reuseStaged ? 'Ready on PC • Queued for Device' : 'Queued',
+            pct: reuseStaged ? null : 0,
             speed: null,
             eta: null,
             receivedBytes: 0,
@@ -784,8 +842,8 @@ export class UnifiedSidecarQueue {
           const reuseStaged = Boolean(e.jobId);
           e.status = reuseStaged ? 'staged' : 'queued';
           e.progress = {
-            phase: reuseStaged ? 'Staged on PC — waiting to save to device' : 'Queued',
-            pct: reuseStaged ? 100 : 0,
+            phase: reuseStaged ? 'Ready on PC • Queued for Device' : 'Queued',
+            pct: reuseStaged ? null : 0,
             speed: null,
             eta: null,
             receivedBytes: 0,
@@ -1495,9 +1553,9 @@ export class UnifiedSidecarQueue {
             };
             entry.progress = {
               phase: wasCacheHit
-                ? 'SSD Cache Hit — saving to device...'
-                : 'Staged on PC — waiting to save to device',
-              pct: 100,
+                ? 'Ready on PC (Cache Hit) • Queued for Device'
+                : 'Ready on PC • Queued for Device',
+              pct: null,
               speed: null,
               eta: null,
               receivedBytes: 0,

@@ -621,6 +621,7 @@ export default function App() {
     playlistDownloaderRef.current = new UnifiedSidecarQueue();
   }
   const [resumeQueuePromptCount, setResumeQueuePromptCount] = useState(0);
+  const [pcStreamOverride, setPcStreamOverride] = useState(null); // null | { itemId, streamUrl }
   const sidecarWasOfflineRef = useRef(playlistDownloaderRef.current.isAwaitingReconnect());
   const resumePromptDismissedRef = useRef(false);
   const initialQueuePulledRef = useRef(false);
@@ -2681,6 +2682,58 @@ export default function App() {
   }, [activeQueueEntryForPlayer]);
 
   // Queue First, Check Sidecar Second: ALWAYS save items to persistent downloadQueue BEFORE checking Sidecar!
+  const handlePrioritizeStagedItem = useCallback((videoId) => {
+    if (!videoId) return;
+    playlistDownloaderRef.current?.prioritizeStagedItem?.(videoId);
+  }, []);
+
+  const handleStreamFromPcNow = useCallback(
+    (item, entry) => {
+      const itemId = item?.id || item?.videoId || entry?.itemId;
+      const jobId = entry?.jobId;
+      const base = (sidecarUrl || '').trim().replace(/\/+$/, '');
+      const key = (sidecarApiKey || '').trim();
+      if (!itemId || !jobId || !base || !key) {
+        showNotice('Sidecar stream URL is not ready yet.', 'error');
+        return;
+      }
+      const streamUrl = `${base}/extract/download/${encodeURIComponent(
+        jobId
+      )}?apiKey=${encodeURIComponent(key)}&keep=1`;
+      setPcStreamOverride({ itemId, streamUrl });
+      showNotice('Streaming directly from Home Sidecar (saving offline in background)...', 'info');
+    },
+    [sidecarUrl, sidecarApiKey, showNotice]
+  );
+
+  const activeStagedEntry = useMemo(() => {
+    const id = activeItem?.id || activeItem?.videoId;
+    if (!id || !Array.isArray(sidecarQueue)) return null;
+    return (
+      sidecarQueue.find(
+        (e) =>
+          (e.itemId === id || e.videoId === id) &&
+          (e.status === 'staged' || e.status === 'saving')
+      ) || null
+    );
+  }, [activeItem?.id, activeItem?.videoId, sidecarQueue]);
+
+  const effectivePlayerSource = useMemo(() => {
+    if (!activeItem) return null;
+    if (
+      pcStreamOverride &&
+      pcStreamOverride.itemId === (activeItem.id || activeItem.videoId) &&
+      !activeItem.isOfflineReady
+    ) {
+      return {
+        ...activeItem,
+        sourceType: 'direct',
+        sourceUrl: pcStreamOverride.streamUrl,
+      };
+    }
+    return activeItem;
+  }, [activeItem, pcStreamOverride]);
+
   const handleFetchViaSidecar = useCallback(
     async (targetItem, format = 'mp4', qualityOverride = null) => {
       const url = getExternalUrl(targetItem);
@@ -4975,7 +5028,7 @@ export default function App() {
               {activeItem ? (
                 <VideoPlayer
                   ref={playerRef}
-                  source={activeItem}
+                  source={effectivePlayerSource}
                   initialTime={activeItem.lastPosition || 0}
                   playbackSpeed={playbackSpeed}
                   seekInterval={seekInterval}
@@ -5020,6 +5073,9 @@ export default function App() {
                   onExitTheater={() => handleModeChange('study')}
                   onReplaceWithLocalFile={handleReplaceWithLocalFile}
                   onFetchViaSidecar={handleFetchViaSidecar}
+                  onPrioritizeStagedItem={handlePrioritizeStagedItem}
+                  onStreamFromPcNow={handleStreamFromPcNow}
+                  stagedEntry={activeStagedEntry}
                   onNotify={showNotice}
                 />
               ) : (
@@ -5041,7 +5097,7 @@ export default function App() {
                 {activeItem ? (
                   <VideoPlayer
                     ref={playerRef}
-                    source={activeItem}
+                    source={effectivePlayerSource}
                     initialTime={activeItem.lastPosition || 0}
                     playbackSpeed={playbackSpeed}
                     seekInterval={seekInterval}
@@ -5085,6 +5141,9 @@ export default function App() {
                     onProgressSave={handleProgressSave}
                     onReplaceWithLocalFile={handleReplaceWithLocalFile}
                     onFetchViaSidecar={handleFetchViaSidecar}
+                    onPrioritizeStagedItem={handlePrioritizeStagedItem}
+                    onStreamFromPcNow={handleStreamFromPcNow}
+                    stagedEntry={activeStagedEntry}
                     onNotify={showNotice}
                   />
                 ) : (
@@ -5306,7 +5365,7 @@ export default function App() {
                 <div className="h-44 overflow-hidden rounded-2xl">
                   <VideoPlayer
                     ref={playerRef}
-                    source={activeItem}
+                    source={effectivePlayerSource}
                     initialTime={activeItem.lastPosition || 0}
                     playbackSpeed={playbackSpeed}
                     seekInterval={seekInterval}
@@ -5350,6 +5409,9 @@ export default function App() {
                     onProgressSave={handleProgressSave}
                     onReplaceWithLocalFile={handleReplaceWithLocalFile}
                     onFetchViaSidecar={handleFetchViaSidecar}
+                    onPrioritizeStagedItem={handlePrioritizeStagedItem}
+                    onStreamFromPcNow={handleStreamFromPcNow}
+                    stagedEntry={activeStagedEntry}
                     onNotify={showNotice}
                   />
                 </div>
