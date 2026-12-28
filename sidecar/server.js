@@ -7,6 +7,12 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import {
+  configureOperationLogger,
+  logOp,
+  readOpLogs,
+  clearOpLogs,
+} from './operationLogger.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,6 +44,7 @@ const SIDECAR_CACHE_MAX_BYTES = Math.round(SIDECAR_CACHE_MAX_GB * 1024 * 1024 * 
 fs.mkdirSync(WORK_DIR, { recursive: true });
 fs.mkdirSync(STAGED_DIR, { recursive: true });
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+configureOperationLogger(CACHE_DIR);
 let draining = false;
 let cacheIndex = {}; // `${videoId}_${format}_${quality}` -> cached entry metadata
 const MAX_FILESIZE = process.env.MAX_FILESIZE || '1.5G';
@@ -1096,7 +1103,7 @@ function startExtractionJob({
   const videoId = extractYouTubeVideoId(url);
 
   if (force && videoId) {
-    const exactKey = buildCacheKey(videoId, ext, safeQuality);
+    const exactKey = makeCacheKey(videoId, ext, safeQuality);
     const existing = cacheIndex[exactKey];
     if (existing) {
       if (existing.filePath) {
@@ -1175,7 +1182,7 @@ function startExtractionJob({
   };
 
   if (videoId) {
-    const cacheKey = buildCacheKey(videoId, ext, safeQuality);
+    const cacheKey = makeCacheKey(videoId, ext, safeQuality);
     job._cacheKey = cacheKey;
     inFlightDownloads.set(cacheKey, job);
   }
@@ -1211,6 +1218,7 @@ function startExtractionJob({
         includeSubtitles && !isAudio ? `, on-demand-lang:${dubLanguage || 'en'}` : ', single-lang-default'
       }) extraction: ${url}`
     );
+    logOp(videoId || 'SYSTEM', 'YT_REQ', `yt-dlp started | ${ext} ${safeQuality}`);
 
     const proc = spawn(YT_DLP_BIN, args, { windowsHide: true });
     job.proc = proc;
@@ -1288,6 +1296,11 @@ function startExtractionJob({
           );
 
         console.error(`[Job ${jobId}] Failed (code ${code}${is429 ? ', 429' : ''}): ${detail}`);
+        logOp(
+          videoId || 'SYSTEM',
+          'YT_ERR',
+          `code=${is429 ? 429 : code} | msg="${String(detail || '').replace(/"/g, "'").slice(0, 140)}"`
+        );
         cleanupJobFiles(jobId);
         job.state = 'error';
         job.phase = 'Failed';
@@ -1348,12 +1361,24 @@ function startExtractionJob({
         finalPath = cachedEntry.filePath;
         sanitizedTitle = cachedEntry.sanitizedTitle;
         job.isCached = true;
+        logOp(
+          videoId || 'SYSTEM',
+          'CACHE_SAVE',
+          `${(fileSize / (1024 * 1024)).toFixed(1)} MB | file="${path.basename(finalPath)}"`
+        );
         // Clean up temporary .vtt / .title.txt files from WORK_DIR
         cleanupJobFiles(jobId);
       } catch (cacheErr) {
         console.warn(`[Job ${jobId}] SSD cache commit failed, serving from tmp: ${cacheErr.message}`);
         finalPath = foundFile;
       }
+
+      const ytElapsedSec = ((Date.now() - job.createdAt) / 1000).toFixed(1);
+      logOp(
+        videoId || 'SYSTEM',
+        'YT_OK',
+        `${ytElapsedSec}s | ${(fileSize / (1024 * 1024)).toFixed(1)} MB | merged to cache`
+      );
 
       job.filePath = finalPath;
       job.fileSize = fileSize;
@@ -1674,6 +1699,11 @@ app.post('/extract/start', requireApiKey, (req, res) => {
   const cleanFormat = format === 'mp3' ? 'mp3' : 'mp4';
   const cleanQuality = normalizeQuality(quality);
   const videoId = extractYouTubeVideoId(url);
+  logOp(
+    videoId || 'SYSTEM',
+    'REQ_RCVD',
+    `${cleanFormat} ${cleanQuality}${wantsForce ? ' force=true' : ''} | title="${String(title || '').slice(0, 48)}"`
+  );
 
   // Cache-first check & in-flight deduplication (bypassed ONLY when wantsForce && valid admin key)
   if (!wantsForce) {
@@ -1699,7 +1729,7 @@ app.post('/extract/start', requireApiKey, (req, res) => {
     }
 
     if (videoId) {
-      const inflightKey = buildCacheKey(videoId, cleanFormat, cleanQuality);
+      const inflightKey = makeCacheKey(videoId, cleanFormat, cleanQuality);
       const existingInFlight = inFlightDownloads.get(inflightKey);
       if (
         existingInFlight &&
@@ -1743,6 +1773,11 @@ app.post('/extract/start', requireApiKey, (req, res) => {
   });
 
   res.setHeader('X-Sidecar-Cache', job.cacheHit ? 'HIT' : 'MISS');
+  if (job.cacheHit) {
+    logOp(videoId || 'SYSTEM', 'CACHE_HIT', `bytes=${job.fileSize || 0}`);
+  } else {
+    logOp(videoId || 'SYSTEM', 'CACHE_MISS', `queued_pos=${globalYtDlpQueue.length}`);
+  }
   return res.status(202).json({
     jobId: job.id,
     state: job.state,
@@ -1880,13 +1915,51 @@ function streamMediaWithRangeSupport(req, res, job, onDone) {
   }
 
   const stream = fs.createReadStream(job.filePath, streamOpts);
+  const streamStartTs = Date.now();
+  const streamTag = job.videoId || 'SYSTEM';
+  let bytesSent = 0;
+  let streamEndedLogged = false;
+  const expectedStreamBytes = streamOpts ? streamOpts.end - streamOpts.start + 1 : totalSize;
+  logOp(
+    streamTag,
+    'STREAM_START',
+    `bytes=${expectedStreamBytes} | cache=${job.cacheHit ? 'HIT' : 'MISS'}`
+  );
+  stream.on('data', (chunk) => {
+    bytesSent += chunk.length;
+  });
   stream.on('error', (err) => {
     console.error(`[Job ${job.id}] Stream error:`, err.message);
+    if (!streamEndedLogged) {
+      streamEndedLogged = true;
+      logOp(
+        streamTag,
+        'STREAM_DROP',
+        `sent=${(bytesSent / (1024 * 1024)).toFixed(1)}/${(expectedStreamBytes / (1024 * 1024)).toFixed(1)} MB | reason=${err.message}`
+      );
+    }
     onDone?.();
     if (!res.headersSent) res.status(500).json({ error: 'Failed to stream extracted file' });
   });
-  res.on('finish', () => onDone?.());
-  res.on('close', () => onDone?.());
+  res.on('finish', () => {
+    if (!streamEndedLogged) {
+      streamEndedLogged = true;
+      const elapsedSec = ((Date.now() - streamStartTs) / 1000).toFixed(1);
+      logOp(streamTag, 'STREAM_END', `${elapsedSec}s | status=complete | bytes=${bytesSent}`);
+    }
+    onDone?.();
+  });
+  res.on('close', () => {
+    if (!streamEndedLogged && !res.writableEnded) {
+      streamEndedLogged = true;
+      logOp(
+        streamTag,
+        'STREAM_DROP',
+        `sent=${(bytesSent / (1024 * 1024)).toFixed(1)}/${(expectedStreamBytes / (1024 * 1024)).toFixed(1)} MB | reason=client_closed`
+      );
+    }
+    onDone?.();
+  });
   stream.pipe(res);
 }
 
@@ -2977,6 +3050,34 @@ app.patch('/api/cache/:key', requireAdminKey, (req, res) => {
       lastAccessedAt: entry.lastAccessedAt,
     },
   });
+});
+
+// =========================================================================
+// Structured Operation Log Endpoints (`operationlog.txt`)
+// =========================================================================
+
+// Lightweight fire-and-forget endpoint for client (tablet/phone) lifecycle events
+app.post('/api/logs/client', requireApiKey, (req, res) => {
+  const { videoId = 'SYSTEM', stage = 'CLIENT_EVENT', details = '' } = req.body || {};
+  const allowedStage = String(stage || 'CLIENT_EVENT')
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '')
+    .slice(0, 24);
+  logOp(videoId, allowedStage || 'CLIENT_EVENT', String(details || '').slice(0, 260));
+  return res.json({ ok: true });
+});
+
+app.get('/api/logs', requireAdminKey, (req, res) => {
+  const lines = Number(req.query.lines) || 200;
+  const videoId = String(req.query.videoId || '').trim();
+  const result = readOpLogs({ lines, videoId });
+  return res.json(result);
+});
+
+app.delete('/api/logs', requireAdminKey, (req, res) => {
+  const ok = clearOpLogs();
+  logOp('SYSTEM', 'LOGS_CLEARED', 'Admin cleared operationlog.txt');
+  return res.json({ ok });
 });
 
 // Reject all unknown routes cleanly

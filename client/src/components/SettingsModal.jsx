@@ -27,6 +27,7 @@ import {
   VIDEO_QUALITY_OPTIONS,
 } from '../utils/sidecarClient';
 import SidecarLibraryPanel from './SidecarLibraryPanel';
+import SidecarLogsPanel from './SidecarLogsPanel';
 
 const STORAGE_CAP_OPTIONS = [
   { mb: 1024, label: '1 GB (1024 MB)' },
@@ -216,10 +217,41 @@ export default function SettingsModal({
             >
               Sidecar Library
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('logs')}
+              className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
+                activeTab === 'logs'
+                  ? 'bg-obsidian-800 text-emerald-300 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Operation Logs
+            </button>
           </div>
         )}
 
-        {isAdmin && activeTab === 'library' ? (
+        {isAdmin && activeTab === 'logs' ? (
+          <div className="space-y-4">
+            <SidecarLogsPanel
+              sidecarUrl={scUrl}
+              sidecarApiKey={scKey}
+              sidecarAdminKey={scAdminKey}
+            />
+            <div className="flex items-center justify-between gap-2 pt-2">
+              <span className="font-mono text-[10px] text-zinc-500">
+                StudyMedia v4.7.2 • Dec 28
+              </span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl bg-obsidian-800 px-4 py-2 text-xs font-semibold text-zinc-200 hover:bg-obsidian-700"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : isAdmin && activeTab === 'library' ? (
           <div className="space-y-4">
             <SidecarLibraryPanel
               sidecarUrl={scUrl}
@@ -228,7 +260,7 @@ export default function SettingsModal({
             />
             <div className="flex items-center justify-between gap-2 pt-2">
               <span className="font-mono text-[10px] text-zinc-500">
-                StudyMedia v4.7.1 • Dec 28
+                StudyMedia v4.7.2 • Dec 28
               </span>
               <button
                 type="button"
@@ -735,7 +767,7 @@ export default function SettingsModal({
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <span className="font-mono text-[10px] text-zinc-500">
-              StudyMedia v4.7.1 • Dec 28
+              StudyMedia v4.7.2 • Dec 28
             </span>
             <div className="flex items-center gap-2">
               <button

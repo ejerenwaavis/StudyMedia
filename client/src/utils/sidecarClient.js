@@ -316,8 +316,10 @@ export async function waitForSidecarJob({
   }
 
   if (startRes.status === 401 || startRes.status === 403) {
-    const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
-    err.isSidecarDisconnect = true;
+    const body = await startRes.json().catch(() => ({}));
+    const err = new Error(body?.error || `Sidecar rejected request (HTTP ${startRes.status}). Check Settings.`);
+    err.httpStatus = startRes.status;
+    err.isSidecarHttpError = true;
     throw err;
   }
 
@@ -350,11 +352,9 @@ export async function waitForSidecarJob({
     if (errBody?.code === 'STAGING_FULL') {
       err.isStagingFull = true;
     }
-    if (
-      !err.isStagingFull &&
-      (startRes.status === 502 || startRes.status === 503 || startRes.status === 504)
-    ) {
-      err.isSidecarDisconnect = true;
+    err.httpStatus = startRes.status;
+    if (!err.isDraining) {
+      err.isSidecarHttpError = true;
     }
     throw err;
   }
@@ -427,8 +427,9 @@ export async function waitForSidecarJob({
     }
 
     if (statusRes.status === 401 || statusRes.status === 403) {
-      const err = new Error('Sidecar rejected API key (401 Unauthorized). Check Settings.');
-      err.isSidecarDisconnect = true;
+      const err = new Error(`Sidecar rejected request (HTTP ${statusRes.status}). Check Settings.`);
+      err.httpStatus = statusRes.status;
+      err.isSidecarHttpError = true;
       throw err;
     }
 
@@ -462,7 +463,8 @@ export async function waitForSidecarJob({
         const err = new Error(
           await readErrorMessage(statusRes, `Sidecar status error (HTTP ${statusRes.status})`)
         );
-        if (statusRes.status >= 500) err.isSidecarDisconnect = true;
+        err.httpStatus = statusRes.status;
+        err.isSidecarHttpError = true;
         throw err;
       }
       continue;
@@ -593,8 +595,9 @@ export async function openStagedDownload({ baseUrl, apiKey, jobId, format = 'mp4
     const err = new Error(
       await readErrorMessage(dlRes, `Failed to download staged file (HTTP ${dlRes.status})`)
     );
+    err.httpStatus = dlRes.status;
+    err.isSidecarHttpError = true;
     if (dlRes.status === 404 || dlRes.status === 409) err.isStagedGone = true;
-    else if (dlRes.status >= 500) err.isSidecarDisconnect = true;
     throw err;
   }
 
@@ -1172,6 +1175,67 @@ export async function renameSidecarCacheItem({ baseUrl, apiKey, adminKey, key, t
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Failed to rename cached item (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+
+// =========================================================================
+// Operation Logs Client (`operationlog.txt` reporting & admin viewer)
+// =========================================================================
+
+/**
+ * Fire-and-forget client lifecycle log reporter -> Sidecar operationlog.txt.
+ * Never throws or blocks downloads if logging fails.
+ */
+export function reportClientOpLog({ baseUrl, apiKey, videoId, stage, details = '' } = {}) {
+  try {
+    const stored = loadSidecarConfig();
+    const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+    const resolvedKey = (apiKey !== undefined ? apiKey : stored.sidecarApiKey || '').trim();
+    if (!cleanUrl || !resolvedKey) return;
+    fetch(`${cleanUrl}/api/logs/client`, {
+      method: 'POST',
+      headers: buildAuthHeaders(resolvedKey, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        videoId: String(videoId || 'SYSTEM'),
+        stage: String(stage || 'CLIENT_EVENT'),
+        details: String(details || '').slice(0, 260),
+      }),
+    }).catch(() => {});
+  } catch {
+    // never interrupt downloads
+  }
+}
+
+export async function fetchSidecarOpLogs({ baseUrl, apiKey, adminKey, lines = 200, videoId = '' } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  if (!cleanUrl) throw new Error('Sidecar URL is not configured.');
+  const qs = new URLSearchParams({ lines: String(lines) });
+  if (videoId) qs.set('videoId', videoId);
+  const res = await fetch(`${cleanUrl}/api/logs?${qs.toString()}`, {
+    method: 'GET',
+    headers: resolveAdminHeaders(adminKey, apiKey),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to load operation logs (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function clearSidecarOpLogs({ baseUrl, apiKey, adminKey } = {}) {
+  const stored = loadSidecarConfig();
+  const cleanUrl = normalizeBaseUrl(baseUrl !== undefined ? baseUrl : stored.sidecarUrl);
+  if (!cleanUrl) throw new Error('Sidecar URL is not configured.');
+  const res = await fetch(`${cleanUrl}/api/logs`, {
+    method: 'DELETE',
+    headers: resolveAdminHeaders(adminKey, apiKey),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to clear operation logs (HTTP ${res.status})`);
   }
   return data;
 }

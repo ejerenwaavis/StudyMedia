@@ -5,6 +5,7 @@ import {
   openStagedDownload,
   ackStagedJob,
   cancelSidecarJob,
+  reportClientOpLog,
 } from './sidecarClient.js';
 import { getExternalUrl } from './sourceDetector.js';
 import {
@@ -1565,9 +1566,10 @@ export class UnifiedSidecarQueue {
               continue;
             }
 
-            // Sidecar disconnected/draining OR only this single YouTube video failed?
+            // Sidecar disconnected/draining OR HTTP 4xx/5xx server error?
+            // NEVER mislabel HTTP 4xx/5xx responses as "Sidecar was offline"!
             let sidecarDropped = Boolean(err?.isSidecarDisconnect);
-            if (!sidecarDropped) {
+            if (!sidecarDropped && !err?.isSidecarHttpError) {
               const probe = await checkSidecarHealth(
                 liveCfg.sidecarUrl,
                 liveCfg.sidecarApiKey,
@@ -1577,8 +1579,25 @@ export class UnifiedSidecarQueue {
             }
 
             if (sidecarDropped) {
+              reportClientOpLog({
+                baseUrl: liveCfg.sidecarUrl,
+                apiKey: liveCfg.sidecarApiKey,
+                videoId: entry.videoId || entry.itemId,
+                stage: 'CLIENT_NET_DROP',
+                details: err?.message || 'sidecar_disconnected',
+              });
               this._handleSidecarDisconnect(entry, err);
               break;
+            }
+
+            if (err?.isSidecarHttpError) {
+              reportClientOpLog({
+                baseUrl: liveCfg.sidecarUrl,
+                apiKey: liveCfg.sidecarApiKey,
+                videoId: entry.videoId || entry.itemId,
+                stage: 'CLIENT_SAVE_ERR',
+                details: `http=${err.httpStatus || 0} | msg="${String(err.message || '').slice(0, 140)}"`,
+              });
             }
 
             // Sidecar still online -> only this item fails; persist with retry flag and continue
@@ -1798,6 +1817,14 @@ export class UnifiedSidecarQueue {
               (entry?.playlistName ? { id: entry.playlistId, name: entry.playlistName } : null)
           );
           // Zero-RAM atomic direct-to-disk streaming using the exact sanitized YouTube video title!
+          const saveStartTs = Date.now();
+          reportClientOpLog({
+            baseUrl,
+            apiKey,
+            videoId: entry.videoId || entry.itemId,
+            stage: 'CLIENT_SAVE_START',
+            details: `bytes=${expectedBytes} | cache=${opened.cacheStatus || 'UNKNOWN'}`,
+          });
           const saved = await saveStreamToFolder(
             entry.itemId,
             ext,
@@ -1813,6 +1840,14 @@ export class UnifiedSidecarQueue {
             },
             targetDir
           );
+          const saveElapsedSec = ((Date.now() - saveStartTs) / 1000).toFixed(1);
+          reportClientOpLog({
+            baseUrl,
+            apiKey,
+            videoId: entry.videoId || entry.itemId,
+            stage: 'CLIENT_SAVE_OK',
+            details: `${saveElapsedSec}s | ${(saved.sizeBytes / (1024 * 1024)).toFixed(1)} MB | file="${saved.fileName}"`,
+          });
           blobId = saved.localBlobId;
           storageBackend = 'folder';
           savedFileName = saved.fileName;
